@@ -52,6 +52,12 @@ The entry is already added to `opencode.jsonc`.
    The server saves the path to `~/.skyrim-modding-mcp/config.json` for later sessions.
 3. If `indexing.running` is true, wait and call `skyrim_status` again. Lookups work against indexed data while the build runs.
 
+Warm startup:
+- After a successful reconcile, the server saves the source stamp in the `meta` table with key `source_stamp`. The stamp covers plugin and archive sizes and mtimes, plugin list files, Data path, and `load_order_mode`.
+- A new server process with the same stamp starts idle: it does not start a background reconcile and tool replies do not include an `indexing` field.
+- The first run without a saved stamp, or any plugin, archive, list, or mode change, starts an incremental reconcile. A fatal build failure leaves the old stamp in place so a later call retries.
+- `skyrim_configure` always forces a reconcile for the new settings and saves the new stamp on success.
+
 Discovery order on a new machine:
 - Environment variables `SKYRIM_GAME_DIR` or `SKYRIM_DATA_DIR`.
 - Saved config file.
@@ -60,16 +66,32 @@ Discovery order on a new machine:
 
 `plugins.txt` and `loadorder.txt` are found in `%LOCALAPPDATA%\Skyrim Special Edition\` or the Data folder.
 Pass `plugins_txt` or `loadorder_txt` to `skyrim_configure` to override them. Pass `""` to clear an override.
+Pass `load_order_mode` to select the active order rule. Omit it to keep the saved value.
 
 Home folder defaults to `~/.skyrim-modding-mcp`. Set `SKYRIM_MODDING_MCP_HOME` to change it.
-The cache lives in `cache/index.sqlite3`. Extracted archive entries go to `cache/extracted/`.
+The cache lives in `cache/index.sqlite3`. Compact per-plugin record-boundary files for reverse references live in `cache/bounds/`. Extracted archive entries go to `cache/extracted/`.
 
-## Load order rules
+## Load order rules and modes
 
-- With `loadorder.txt`, its sequence is the active order. Enabled entries from `plugins.txt` that are absent from it are appended.
-- With only `plugins.txt`, enabled entries follow every `.esm` in Data. The official masters load first.
+`skyrim_configure(load_order_mode=...)` accepts three values:
+
+| Mode | Active order rule |
+|---|---|
+| `auto` (default) | Use `loadorder.txt` when present. Otherwise use `plugins.txt`. |
+| `plugins_txt` | Ignore `loadorder.txt`. Enabled starred entries from `plugins.txt` follow every `.esm` in Data. |
+| `loadorder` | Use `loadorder.txt` when present. When it is absent, fall back to `auto` rules and report a `loadOrder.note`. |
+
+Base rules:
+- With `loadorder.txt` as the source, its sequence is the base order. Enabled entries from `plugins.txt` that are absent from it are appended.
+- With `plugins.txt` as the source, enabled starred entries follow every `.esm` in Data. The official masters load first.
 - With neither file, the server scans Data: `.esm` first, then other plugins by name.
 - Files listed in a plugin list but missing from Data go to `loadOrder.missing`.
+- A mode change updates the index because load indices and slot mapping change.
+
+Ambiguity warning:
+- In `auto` mode, when both files exist, `skyrim_status.loadOrder.warnings` reports `loadorder.txt` entries that `plugins.txt` does not star and that are not plain `.esm` masters.
+- Examples are light `.esl` plugins and development `.esp` files. The game may load only starred plugins.
+- If the game loads only starred plugins, call `skyrim_configure(load_order_mode="plugins_txt")`.
 
 The server does not read MO2 mod folders. Point `data_dir` at the folder that holds the deployed plugins and archives, or extend the current Data scan later.
 
@@ -77,18 +99,18 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 
 | Tool | Purpose |
 |---|---|
-| `skyrim_status` | Configured folders, load order source, index counts, indexing progress. |
-| `skyrim_configure` | Set and save `game_dir`, `data_dir`, `plugins_txt`, `loadorder_txt`. `full_rebuild=true` rereads all files. |
-| `skyrim_load_order` | Active plugins with load index, light flag, and record count. |
-| `skyrim_resolve` | One RefID, FormID, or exact EditorID to identity, winning plugin, base object, and model path. |
+| `skyrim_status` | Configured folders, `loadOrderMode`, load order source, `loadOrder.warnings`, index counts (`pexScripts`, `pexFunctions`, `pscSources`, `nifCache`, `refCache`, `lastIndexedAt`), indexing progress. |
+| `skyrim_configure` | Set and save `game_dir`, `data_dir`, `plugins_txt`, `loadorder_txt`, and `load_order_mode` (`auto`, `plugins_txt`, or `loadorder`). `full_rebuild=true` rereads all files. |
+| `skyrim_load_order` | Active plugins with load index, light flag, and record count. Also reports `mode`. |
+| `skyrim_resolve` | One RefID, FormID, or exact EditorID to identity, winning plugin, base object, `model`, and `modelAssetPath`. |
 | `skyrim_batch_resolve` | Up to 100 lookups in one call. |
-| `skyrim_fields` | Schema-decoded named fields for one record. Filter by field-name substrings with `fields=[...]` or `contains=...`. |
+| `skyrim_fields` | Schema-decoded named fields for one record. Filter by field-name substrings with `fields=[...]` or `contains=...`. Uses compact raw subrecords when the schema decoder fails. |
 | `skyrim_find_records` | Search by EditorID substring, four-letter signature, or plugin name. |
 | `skyrim_find_assets` | Search BSA entries by path substring or glob. |
-| `skyrim_asset_resolve` | Report loose file and archive matches for an asset path. |
-| `skyrim_asset_extract` | Extract one archive entry to a file and return its path. |
-| `skyrim_nif_summary` | Summarize one `.nif` mesh: format, block counts, controllers with target and key hints, shader materials with UV scale and textures. |
-| `skyrim_nif_query` | Return decoded mesh blocks with references resolved and animation keys inlined. `block_type` accepts an exact type, `controllers`, `shaders`, or is omitted for all decoded blocks. |
+| `skyrim_asset_resolve` | Report loose file and archive matches for an asset path. Retries a bare model path with the `meshes/` prefix. |
+| `skyrim_asset_extract` | Extract one archive entry to a file and return its path. Retries a bare model path with the `meshes/` prefix. |
+| `skyrim_nif_summary` | Summarize one `.nif` mesh: format, block counts, controllers with target and key hints, shader materials with UV scale and textures. Accepts a bare model path. |
+| `skyrim_nif_query` | Return decoded mesh blocks with references resolved and animation keys inlined. `block_type` accepts an exact type, `controllers`, `shaders`, or is omitted for all decoded blocks. Accepts a bare model path. |
 | `skyrim_script_info` | Compiled Papyrus metadata for one script: parent, properties, variables, functions with params and flags, call targets, source line ranges. Optional `function` substring filter. |
 | `skyrim_find_scripts` | Search compiled scripts by name substring, `extends` class (includes transitive subclasses), defined function, property name, or call target substring. |
 | `skyrim_script_source` | Return bounded numbered lines from one loose `.psc` source file. |
@@ -123,11 +145,16 @@ Resolve a placed reference:
     "signature": "ACTI",
     "editorId": "FXNecroTendrilRing",
     "winningPlugin": "Skyrim.esm",
-    "model": "Effects\\FXNecroTendrilRing.nif"
+    "model": "Effects\\FXNecroTendrilRing.nif",
+    "modelAssetPath": "meshes/effects/fxnecrotendrilring.nif"
   },
-  "model": "Effects\\FXNecroTendrilRing.nif"
+  "model": "Effects\\FXNecroTendrilRing.nif",
+  "modelAssetPath": "meshes/effects/fxnecrotendrilring.nif"
 }
 ```
+
+`model` keeps the plugin value. `modelAssetPath` is the lowercase, forward-slash, Data-relative path with the `meshes/` prefix.
+It appears at top level and inside `base` when a model exists.
 
 Read only the water fields you need:
 
@@ -148,6 +175,28 @@ A match inside `Visual Data` returns a path name and only that value:
 `Linear Velocity` returns `{"X": 0.22, "Y": 0.22, "Z": 0.0}`.
 When no filter matches, the reply lists `availableFields` so the agent can retry without a full dump.
 
+### Raw subrecord fallback
+
+The schema decoder accepts most records. It rejects some real records, such as the `Skyrim.esm` copies of QUST `0x04E4E1` (DA09) and WRLD `0x0C350D` (KatariahWorld).
+When the generic and plugin-scoped schema decodes both fail, `skyrim_fields` returns a structured fallback:
+- `schemaDecoded` is `false`, and `decodeError` gives a short message.
+- `subrecords` lists compact entries with `signature`, `size`, and one preview key.
+- A 1-byte payload uses `u8`. A 2-byte payload uses `u16`. A 4-byte payload uses `u32`.
+- Printable ASCII or null-terminated text up to 256 bytes uses `text`.
+- Other payloads use `hex` with the first 32 bytes. A trailing `...` marks a truncated value.
+- `fields` and `contains` filters match subrecord signatures by case-insensitive substring.
+- When no signature matches, `availableSignatures` lists the unique signatures and `hint` explains the retry.
+- `totalFields`, `matchedFields`, and `returnedFields` count subrecords. `truncated` and `omittedSubrecords` report the `max_chars` limit.
+
+The fallback does not write to `object_cache`. Schema-decoded replies include `schemaDecoded: true` and keep their field shape.
+
+```json
+{"query": "0x04E4E1", "contains": "VMAD"}
+```
+
+A failing copy returns `schemaDecoded: false` and one `VMAD` subrecord preview.
+A copy that decodes by schema returns the normal fields and `schemaDecoded: true`.
+
 Work with archive assets:
 
 ```json
@@ -158,6 +207,14 @@ Work with archive assets:
 {"path": "meshes/actors/character/character assets/skeleton.nif"}
 ```
 
+Asset tools accept two path styles:
+- A Data-relative path with either slash style, such as `meshes/architecture/...`.
+- A model path relative to the `meshes/` folder, such as `Architecture\WhiteRun\WRTerrain\WRTreeCircleWater01.nif` from `skyrim_resolve`.
+
+When the requested path resolves to nothing, the path does not start with `meshes/`, and it is not a loose file, the server retries with `meshes/` prepended.
+`skyrim_asset_resolve` and the NIF tools put the resolved asset path in `path` and put the original normalized input in `requestedPath`.
+`skyrim_asset_extract` puts the resolved asset path in `assetPath` and keeps `path` as the output file path.
+
 `skyrim_asset_extract` returns a file path such as `cache/extracted/Skyrim - Meshes0/meshes/...`.
 Read that file with a normal file tool. File bytes never cross the MCP boundary.
 
@@ -165,6 +222,7 @@ Read that file with a normal file tool. File bytes never cross the MCP boundary.
 
 `skyrim_nif_summary` and `skyrim_nif_query` read a `.nif` asset directly from a loose file or an archive entry.
 Pass the model path from `skyrim_resolve` or `skyrim_fields`, for example `Effects\FXNecroTendrilRing.nif`.
+The server retries a bare model path with the `meshes/` prefix. A reply `path` is the resolved asset path, and `requestedPath` appears when the alias was used.
 Loose files win unless `archive` names one archive.
 The plugin opens the archive, extracts the entry in memory, and parses it. It writes no copy to disk.
 Parsed results are cached in the `nif_cache` table, keyed by archive mtime and entry identity or loose file mtime.
@@ -182,7 +240,8 @@ It decodes these block types by exact block size and verifies that the parser co
 
 Unknown blocks such as geometry, skin, collision, and particle data are skipped by their recorded byte size.
 Vanilla UV scroll comes from shader float controllers, not `NiTextureTransformController`.
-In all 26,337 NIF files of the reference install, every decoded block consumed its full block size.
+In all 26,337 archived NIF files of the reference install, every decoded block consumed its full block size.
+The audit script also checks loose files: 38,369 NIFs and 391,384 decoded blocks total, with zero failures.
 
 ### Waterfall example
 
@@ -295,8 +354,15 @@ Use the source tools together with the metadata tools.
 How the scan works:
 1. Resolve the target to its defining plugin and object id.
 2. For each active plugin that lists that plugin as a master or owns the object, build the exact 32-bit FormID encoding that plugin uses for the target.
-3. Walk the plugin container record by record with a small pure-Python reader. Group headers and record headers come from `struct`. Each record payload is searched with `mmap.find`. Compressed records are decompressed with `zlib` first.
-4. For each matching record, decode subrecords and, when the schema supports the record, named fields. Semantic hits report paths such as `Water` or `Water Type` where the field holds the exact FormID. Raw hits list subrecord signatures such as `VMAD`, `NAM2`, `WNAM`, or `NAME`.
+3. Load the compact record-boundary file for each plugin from `cache/bounds/`. Each file stores, per record, the record start offset, payload start and end offsets, raw FormID, signature, and compressed flag. It is validated by the plugin file size and mtime in nanoseconds and a bounds cache version.
+4. Search the whole plugin file with `mmap.find` in C for the 4-byte target pattern. Map each candidate offset to its record with `bisect` over the sorted payload starts, discard offsets outside a record payload, and deduplicate record hits.
+5. Search compressed records separately by iterating bounds entries marked compressed and decompressing each payload with `zlib` before searching.
+6. For each matching record, decode subrecords and, when the schema supports the record, named fields. Semantic hits report paths such as `Water` or `Water Type` where the field holds the exact FormID. Raw hits list subrecord signatures such as `VMAD`, `NAM2`, `WNAM`, or `NAME`.
+
+Bounds cache:
+- Background reconcile builds missing or stale bounds during the `bounds` phase after `plugins`. A full rebuild clears `cache/bounds/` and rebuilds every plugin file.
+- If bounds are missing or stale when a scan runs, the scan builds and caches them lazily. If the plugin file is unreadable or corrupt, the scan falls back to the record-header walk and still reports the same warning format.
+- Removed plugins have their bounds files pruned during the next reconcile.
 
 Each result groups all plugin copies of one referencing record:
 
@@ -332,9 +398,17 @@ Other verified examples:
 - `skyrim_find_references("000EBEBF")` returns quest `DA09` with `VMAD` hits in `Skyrim.esm`, `Update.esm`, and the unofficial patch.
 
 Performance and cache:
-- A cold scan walks about 1.25 million records. It took 5 to 10 seconds on the reference machine, depending on file cache state.
-- Results are cached in the `ref_cache` table, keyed by target, signature filter, and a hash of plugin sizes, mtimes, load order, and master lists. A warm repeat took about 2 ms.
+- With bounds, a cold uncached scan searches whole plugin files with chunked `mmap.find` calls and maps candidates with `bisect`. A warm repeat uses the `ref_cache` table and took about 1 to 3 ms.
+- On the reference install, a cold uncached scan for a fresh target with bounds on a warm disk scanned 15 plugins and 1,250,214 records in about 3.2 seconds. Most of that time is `zlib` decompression of about 113,000 compressed records. A signature filter skips nonmatching compressed records.
+- The first scan with missing bounds includes the one-time bounds build. Each bounds file is about 33 bytes per record; the 17 files for the reference install totaled 41,257,707 bytes (about 41 MB).
+- Building all missing bounds during a reconcile with no other index changes took about 6.2 seconds on the reference install.
+- Results are cached in the `ref_cache` table, keyed by target, signature filter, and a hash of plugin sizes, mtimes, load order, and master lists.
 - The stored result list holds up to 3,000 referencing records before it reports a truncation.
+
+Lock handling:
+- Every Engine tool method acquires the engine lock internally. `server._call` does not add a second outer lock.
+- `skyrim_find_references` resolves the target, checks the cache, and snapshots plugin rows under the lock. It releases the lock for bounds loading and raw file scanning, then re-acquires it for candidate verification, plugin handle access, SQLite reads and writes, and the cache write.
+- A slow cold reverse-reference scan does not block other tool calls such as `skyrim_status` or `skyrim_script_source`. While a fresh scan ran for about 4.8 seconds, a concurrent `skyrim_script_source` call returned in under 1 ms. SQLite access stays under the engine lock because the store shares one connection.
 
 Limits:
 - The scanner covers active plugins in the load order. It does not scan inactive plugins or BSA contents.
@@ -353,19 +427,32 @@ The index stores these SQLite tables:
 - `psc_sources`: loose `.psc` source text with path, file name, size, and mtime for bounded reading and text search.
 - `ref_cache`: cached reverse-reference scan results keyed by target identity, signature filter, and plugin stamp hash.
 
+Cache files:
+- `cache/bounds/`: one compact `.bounds` file per active plugin with record boundaries for reverse-reference scans. Each file is validated by plugin size, mtime in nanoseconds, and a bounds version.
+
+`skyrim_status.index` reports counts and cache sizes:
+- `plugins`, `records`, `archives`, and `entries`.
+- `pexScripts`, `pexFunctions`, and `pscSources` from the Papyrus tables.
+- `nifCache` and `refCache` from the cache tables.
+- `dbPath` and `dbSizeMb`.
+- `lastIndexedAt` as a UTC ISO timestamp when the `meta` table has `last_indexed_at`.
+
+`skyrim_status` reports `loadOrderMode` and `loadOrder.mode`.
+`loadOrder` also includes `source`, `active`, `light`, `missing`, `enabledInPluginsTxt`, optional `note`, and optional `warnings`.
+
 Rebuild rules:
 - Each plugin or archive is checked by size and mtime in nanoseconds. Unchanged files are skipped.
 - A changed file replaces only its own rows inside one transaction.
-- The first build for the reference install took about 110 seconds for 17 plugins, 1.25 million records, 30 archives, and 181 thousand entries. The database is about 223 MB after checkpoint.
+- The first build for the reference install took about 110 seconds for 17 plugins, 1.25 million records, 30 archives, and 181 thousand entries. The database is about 279 MB after checkpoint.
 - A typical incremental change reindexes one small development plugin in well under a second.
 - Decoded record fields are cached in memory and in `object_cache`. A repeat `skyrim_fields` call returns in about 1 ms.
 - Parsed NIF data is cached in memory and in `nif_cache`. A cold waterfall mesh took about 40 ms to extract and parse. A warm summary or query took under 1 ms.
 - Compiled PEX metadata is stored in normalized tables during background indexing. `skyrim_script_info` took about 8 ms, and index-backed `skyrim_find_scripts` filters took 0.17 to 0.6 seconds.
 - Loose `.psc` text is read once during background indexing with a 16-thread reader, then stored in `psc_sources`. Source reads and text searches take 1 to 150 ms after that.
-- Index phases appear in `skyrim_status.indexing`: `plugins`, `archives`, `pex`, `psc`, then `done`. Tool replies include an `indexing` object while a build runs.
+- Index phases appear in `skyrim_status.indexing`: `plugins`, `bounds`, `archives`, `pex`, `psc`, then `done`. Tool replies include an `indexing` object while a build runs.
 - Open plugin handles use an LRU limit of four. Resolve and search calls read SQLite only.
 - The build runs in a background thread. `skyrim_configure` waits up to 20 seconds, then returns status. Tool replies include `indexing` while it runs.
-- The server checks Data folder and list file stamps on calls, throttled to every two seconds, and starts an incremental rebuild on a change.
+- The server checks Data folder and list file stamps on calls, throttled to every two seconds, and starts an incremental rebuild on a change. The persisted `source_stamp` meta key lets a new process skip that reconcile when nothing changed.
 
 ## Scope and limits
 
@@ -383,7 +470,15 @@ Rebuild rules:
 ```powershell
 uv run pytest -q
 uv run python tests/smoke_skyrim.py "C:\Games\Skyrim Special Edition"
+uv run python scripts/audit_vanilla.py "C:\Games\Skyrim Special Edition"
+uv run python scripts/audit_vanilla.py "C:\Games\Skyrim Special Edition" --json
 ```
 
 The smoke script uses a temporary home folder when `SKYRIM_MODDING_MCP_HOME` is unset and leaves the real config untouched.
 Set `SKYRIM_MODDING_MCP_HOME` to test the real home cache.
+
+`scripts/audit_vanilla.py` scans every `.nif` and `.pex` entry in the Data archives plus loose files.
+It fails on any parse error or incomplete decoded NIF block and exits with code 1.
+FaceGen trailing bytes stay informational.
+The reference install passed with 38,369 NIFs, 391,384 decoded blocks, 16,272 PEX files, and zero failures.
+`--json` prints one machine-readable object. Desktop runs took about 60 to 190 seconds depending on disk cache state.

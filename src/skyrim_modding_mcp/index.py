@@ -13,10 +13,17 @@ from pathlib import Path
 
 import bethkit as bk
 
-from .config import ARCHIVE_SUFFIXES
+from .config import ARCHIVE_SUFFIXES, bounds_dir
 from .ids import normalize_asset_path, plugin_key
 from .loadorder import OrderEntry
 from .pex import PexError, parse_pex
+from .references import (
+    bounds_file_path,
+    build_bounds,
+    clear_bounds_cache,
+    read_bounds,
+    write_bounds,
+)
 
 SCHEMA_VERSION = "1"
 
@@ -573,6 +580,7 @@ def reconcile_index(
         except Exception:
             conn.execute("ROLLBACK")
             raise
+        clear_bounds_cache(bounds_dir())
 
     progress.update(
         running=True,
@@ -627,6 +635,32 @@ def reconcile_index(
                     _delete_plugin(conn, entry.name)
         progress.update(records_done=records_total)
     progress.update(done=len(entries), current=None)
+
+    # Record bounds cache: compact per-plugin tables for reverse-reference scans.
+    progress.update(phase="bounds", done=0, total=len(entries), current=None)
+    bounds_root = bounds_dir()
+    active_bounds: set[str] = set()
+    for position, entry in enumerate(entries):
+        progress.update(current=entry.display, done=position, phase="bounds")
+        cache_path = bounds_file_path(bounds_root, entry.name)
+        active_bounds.add(cache_path.name)
+        try:
+            existing_bounds = read_bounds(cache_path, entry.path)
+            if existing_bounds is None:
+                write_bounds(cache_path, build_bounds(entry.path))
+        except Exception as exc:
+            progress.add_error(f"{entry.display} bounds: {type(exc).__name__}: {exc}")
+        progress.update(done=position + 1)
+    progress.update(done=len(entries), current=None)
+    try:
+        for child in bounds_root.glob("*.bounds"):
+            if child.name not in active_bounds:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
     # Archives: every .bsa / .ba2 in the Data folder root.
     archive_files: list[Path] = []

@@ -23,6 +23,18 @@ CANONICAL_MASTERS = (
 PLUGIN_SUFFIXES = {".esm", ".esp", ".esl"}
 ARCHIVE_SUFFIXES = {".bsa", ".ba2"}
 
+LOAD_ORDER_MODES = ("auto", "plugins_txt", "loadorder")
+DEFAULT_LOAD_ORDER_MODE = "auto"
+
+
+def validate_load_order_mode(value: object) -> str:
+    """Return a valid load-order mode key or raise ValueError."""
+    mode = str(value).strip().lower()
+    if mode not in LOAD_ORDER_MODES:
+        allowed = ", ".join(LOAD_ORDER_MODES)
+        raise ValueError(f"Invalid load_order_mode: {value!r}. Allowed values: {allowed}.")
+    return mode
+
 
 def home_dir() -> Path:
     override = os.environ.get("SKYRIM_MODDING_MCP_HOME")
@@ -45,6 +57,12 @@ def index_db_path() -> Path:
     return cache_dir() / "index.sqlite3"
 
 
+def bounds_dir() -> Path:
+    path = cache_dir() / "bounds"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def extracted_dir() -> Path:
     path = cache_dir() / "extracted"
     path.mkdir(parents=True, exist_ok=True)
@@ -64,6 +82,7 @@ class Config:
     data_dir: str | None = None
     plugins_txt: str | None = None
     loadorder_txt: str | None = None
+    load_order_mode: str = DEFAULT_LOAD_ORDER_MODE
 
     def save(self) -> None:
         path = config_path()
@@ -81,12 +100,18 @@ class Config:
             return cls()
         if not isinstance(data, dict):
             return cls()
+        mode = data.get("load_order_mode")
+        if not isinstance(mode, str) or mode.strip().lower() not in LOAD_ORDER_MODES:
+            mode = DEFAULT_LOAD_ORDER_MODE
+        else:
+            mode = mode.strip().lower()
         return cls(
             version=CONFIG_VERSION,
             game_dir=data.get("game_dir"),
             data_dir=data.get("data_dir"),
             plugins_txt=data.get("plugins_txt"),
             loadorder_txt=data.get("loadorder_txt"),
+            load_order_mode=mode,
         )
 
     @classmethod

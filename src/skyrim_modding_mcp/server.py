@@ -23,13 +23,17 @@ Use it instead of reading plugin or BSA bytes in the conversation.
 
 Workflow:
 1. Call skyrim_status first on a new session. If configured is false, call skyrim_configure with the Skyrim install folder.
-2. skyrim_resolve converts a console RefID or FormID into a record identity and its base object. It also accepts an exact EditorID.
-3. skyrim_fields returns schema-decoded fields for one record. Pass fields=[...] with field-name substrings, for example fields=["Linear Velocity"], to keep the response small.
+2. skyrim_resolve converts a console RefID or FormID into a record identity and its base object. It also accepts an exact EditorID. model is the record model path. modelAssetPath is the Data-relative path with the meshes/ prefix.
+3. skyrim_fields returns schema-decoded fields for one record. Pass fields=[...] with field-name substrings, for example fields=["Linear Velocity"], to keep the response small. When the schema decoder rejects a record, the reply has schemaDecoded=false and a compact subrecords list.
 4. skyrim_find_records searches EditorIDs by substring, a signature such as WATR, or a plugin name.
-5. skyrim_find_assets, skyrim_asset_resolve, and skyrim_asset_extract work with loose files and BSA archive entries by path. They never return file bytes.
+5. skyrim_find_assets, skyrim_asset_resolve, and skyrim_asset_extract work with loose files and BSA archive entries by path. They never return file bytes. Asset tools accept a Data-relative path or a model path relative to meshes/.
 6. skyrim_nif_summary and skyrim_nif_query decode NIF materials and animation controllers from a record model path. Use them for mesh-driven values such as UV scroll keys, shader UV scale, and texture lists.
 7. skyrim_script_info, skyrim_find_scripts, skyrim_script_source, and skyrim_search_scripts cover compiled Papyrus metadata and loose .psc source text. Use them for script properties, function signatures, events, call targets, and source examples.
 8. skyrim_find_references answers "who uses this FormID": it scans active plugin records for fields and subrecords that contain the target FormID and returns the referencing records grouped with their field paths. Use signature to narrow results to one referencing record type such as QUST or REFR.
+
+Load order notes:
+- skyrim_status.loadOrderMode shows the active rule: auto, plugins_txt, or loadorder.
+- loadOrder.warnings reports entries in loadorder.txt that plugins.txt does not star in auto mode. Call skyrim_configure(load_order_mode="plugins_txt") when the game loads only starred plugins.
 
 Papyrus notes:
 - skyrim_script_info reads an indexed compiled .pex: parent, properties, variables, states, functions, params, native flags, call targets, and source line ranges. It does not need to re-extract the script.
@@ -37,7 +41,8 @@ Papyrus notes:
 - skyrim_script_source and skyrim_search_scripts need loose .psc files under Data. The server indexes and caches their text in SQLite.
 
 NIF notes:
-- Pass the model path from skyrim_resolve or skyrim_fields, for example "Effects\\FXNecroTendrilRing.nif". Loose files win over archive entries unless archive names one.
+- Pass the model path from skyrim_resolve or skyrim_fields, for example "Effects\\FXNecroTendrilRing.nif". The server adds the meshes/ prefix when that path is not found. Loose files win over archive entries unless archive names one.
+- A reply path is the resolved asset path. requestedPath appears when the server used the meshes/ alias.
 - In vanilla meshes, UV scroll usually lives in BSEffectShaderPropertyFloatController or BSLightingShaderPropertyFloatController with controlledVariable "U Offset", "V Offset", "U Scale", or "V Scale". Each controller block carries animation keys with time and value.
 - block_type accepts an exact block type, "controllers", "shaders", or null for all decoded blocks.
 - Parsed NIF results are cached in SQLite. A repeat call does not extract or parse the mesh again.
@@ -80,8 +85,7 @@ def _call(
     engine = ctx.request_context.lifespan_context.engine
     try:
         engine.before_tool()
-        with engine.lock:
-            result = fn(engine)
+        result = fn(engine)
         if isinstance(result, dict) and "indexing" not in result:
             snapshot = engine.progress.snapshot()
             if snapshot.get("running"):
@@ -104,7 +108,11 @@ def _call(
 
 @mcp.tool(annotations=READ_ONLY)
 def skyrim_status(ctx: Context[AppContext]) -> dict[str, Any]:
-    """Report the configured game folder, active load order source, index counts, and indexing progress. Call this first, or when a lookup fails."""
+    """Report the configured game folder, load order mode and source, index counts, and indexing progress. Call this first, or when a lookup fails.
+
+    loadOrderMode is auto, plugins_txt, or loadorder. loadOrder includes source, active, light, missing, enabledInPluginsTxt, optional note, and optional warnings in auto mode.
+    index includes plugins, records, archives, entries, pexScripts, pexFunctions, pscSources, nifCache, refCache, lastIndexedAt, dbPath, and dbSizeMb.
+    """
     return _call(ctx, lambda engine: engine.status())
 
 
@@ -115,6 +123,7 @@ def skyrim_configure(
     data_dir: str | None = None,
     plugins_txt: str | None = None,
     loadorder_txt: str | None = None,
+    load_order_mode: str | None = None,
     full_rebuild: bool = False,
 ) -> dict[str, Any]:
     """Point the server at a Skyrim Special Edition install and start indexing.
@@ -122,6 +131,7 @@ def skyrim_configure(
     game_dir accepts the install folder that holds SkyrimSE.exe and Data, or the Data folder itself.
     data_dir sets an explicit Data folder when game_dir is also given.
     plugins_txt and loadorder_txt optionally override the auto-detected plugin list files. Pass "" to clear an override.
+    load_order_mode selects the active order rule: "auto" uses loadorder.txt when present, "plugins_txt" uses only starred plugins.txt entries after Data .esm files, and "loadorder" requires loadorder.txt and falls back with a note when it is absent. Omit it to keep the saved value.
     The path is saved to the config file for later sessions.
     full_rebuild=True re-reads every plugin and archive.
     """
@@ -132,6 +142,7 @@ def skyrim_configure(
             data_dir=data_dir,
             plugins_txt=plugins_txt,
             loadorder_txt=loadorder_txt,
+            load_order_mode=load_order_mode,
             full_rebuild=full_rebuild,
         ),
     )
@@ -154,6 +165,7 @@ def skyrim_resolve(
     query accepts hex FormIDs with or without 0x, an exact EditorID, or plugin:FormID.
     plugin names the origin plugin for a local object id such as query="0x0EBEBF", plugin="Skyrim.esm".
     The result includes refId, signature, editorId, definitionPlugin, winningPlugin, and model when present.
+    modelAssetPath is the Data-relative meshes/ path when a model exists, at top level and inside base.
     """
     return _call(ctx, lambda engine: engine.resolve(query, plugin))
 
@@ -183,6 +195,7 @@ def skyrim_fields(
     fields is a list of field-name substrings; a field is kept when any substring matches its name, case-insensitive. Example: fields=["Velocity", "Fog"].
     contains is a single field-name substring. Omit both to return every top-level field up to max_chars.
     Decoded results are cached on disk, so a repeat call does not open the plugin again.
+    When the schema decoder fails on a record, the reply has schemaDecoded=false, decodeError, and a compact subrecords list with signature, size, and u8, u16, u32, text, or hex previews. In that mode, fields and contains filter subrecord signatures by case-insensitive substring.
     """
     return _call(
         ctx,
@@ -222,7 +235,10 @@ def skyrim_find_assets(ctx: Context[AppContext], pattern: str, limit: int = 50) 
 
 @mcp.tool(annotations=READ_ONLY)
 def skyrim_asset_resolve(ctx: Context[AppContext], path: str) -> dict[str, Any]:
-    """Report where an asset path exists: as a loose file under Data and/or inside indexed archives. Accepts Data-relative paths with either slash style."""
+    """Report where an asset path exists: as a loose file under Data and/or inside indexed archives. Accepts Data-relative paths with either slash style.
+
+    A model path without the meshes/ prefix is retried with meshes/ prepended. The reply path is the resolved asset path, and requestedPath shows the original input when that alias was used.
+    """
     return _call(ctx, lambda engine: engine.asset_resolve(path))
 
 
@@ -238,6 +254,7 @@ def skyrim_asset_extract(
     A loose file is returned in place with no copy. For an archive entry, the default output goes under the server cache extracted folder.
     out_dir chooses another output root; a relative value resolves under the server cache folder.
     archive forces one archive when several contain the same path.
+    A model path without the meshes/ prefix is retried with meshes/ prepended. assetPath is the resolved asset path, and requestedPath shows the original input when that alias was used.
     """
     return _call(ctx, lambda engine: engine.asset_extract(path, out_dir=out_dir, archive=archive))
 
@@ -250,10 +267,11 @@ def skyrim_nif_summary(
 ) -> dict[str, Any]:
     """Summarize one .nif mesh: format, block type counts, animation controllers, and shader materials.
 
-    path is a Data-relative asset path such as "Effects\\FXNecroTendrilRing.nif" from a record model field.
+    path is a Data-relative asset path or a model path relative to meshes/ such as "Effects\\FXNecroTendrilRing.nif". The server retries with meshes/ prepended when the path is not found.
     Loose files win over archive entries unless archive names one archive.
     Controllers list target block, controlled variable or operation, and key hints.
     Shaders list UV scale, UV offset, and textures.
+    path in the reply is the resolved asset path. requestedPath appears when the meshes/ alias was used.
     """
     return _call(ctx, lambda engine: engine.nif_summary(path, archive=archive))
 
@@ -269,6 +287,7 @@ def skyrim_nif_query(
 ) -> dict[str, Any]:
     """Return decoded blocks from one .nif mesh with references resolved and animation keys inlined.
 
+    path accepts a Data-relative asset path or a model path relative to meshes/. The server retries with meshes/ prepended when the path is not found. path in the reply is the resolved asset path, and requestedPath appears when the alias was used.
     block_type is an exact block type such as "BSLightingShaderProperty", "BSEffectShaderProperty", "BSEffectShaderPropertyFloatController", or "BSWaterShaderProperty". Use "controllers" for all animation controllers, "shaders" for all shader property blocks, or omit it for every decoded block.
     Each controller block embeds animation.keys with time and value pairs. Rate per second is the value change divided by the time change.
     Use "controllers" first when you need UV scroll speed or another animated shader value.

@@ -2,21 +2,35 @@
 
 from __future__ import annotations
 
+import json
+import os
 import struct
+import time
+import zlib
 from pathlib import Path
 
 import bethkit as bk
 import pytest
 
 from skyrim_modding_mcp import config as config_mod
+from skyrim_modding_mcp import engine as engine_mod
 from skyrim_modding_mcp.engine import (
     Engine,
     EngineError,
     _collect_formid_paths,
     _collect_nested_matches,
+    _model_asset_path,
+    _raw_subrecords_from_record,
+    _subrecord_preview,
     fields_to_json,
 )
-from skyrim_modding_mcp.references import scan_plugin_references
+from skyrim_modding_mcp.references import (
+    BOUNDS_VERSION,
+    bounds_file_path,
+    ensure_bounds,
+    read_bounds,
+    scan_plugin_references,
+)
 from skyrim_modding_mcp.ids import (
     hex24,
     hex32,
@@ -26,7 +40,7 @@ from skyrim_modding_mcp.ids import (
     plugin_key,
     safe_relative_parts,
 )
-from skyrim_modding_mcp.loadorder import build_load_order
+from skyrim_modding_mcp.loadorder import auto_mode_warnings, build_load_order
 from skyrim_modding_mcp.pex import PexError, parse_pex
 from skyrim_modding_mcp.nif import NifError, parse_nif
 from skyrim_modding_mcp.nif import find_blocks as find_nif_blocks
@@ -561,3 +575,474 @@ def test_engine_configure_persists_paths_without_indexing(
         assert reloaded.status()["configured"] is True
     finally:
         reloaded.shutdown()
+
+
+def test_load_order_modes_plugins_txt_loadorder_and_auto(tmp_path: Path) -> None:
+    data = tmp_path / "Data"
+    for name in ("Skyrim.esm", "Update.esm", "ModA.esp", "Light.esl"):
+        _touch(data, name)
+    lists = tmp_path / "lists"
+    lists.mkdir()
+    plugins = lists / "plugins.txt"
+    plugins.write_text("*ModA.esp\n*Light.esl\n", encoding="utf-8")
+    loadorder = lists / "loadorder.txt"
+    loadorder.write_text("Skyrim.esm\nUpdate.esm\nLight.esl\nModA.esp\n", encoding="utf-8")
+
+    auto_entries, auto_info = build_load_order(data, plugins, loadorder)
+    assert [entry.name for entry in auto_entries] == [
+        "skyrim.esm",
+        "update.esm",
+        "light.esl",
+        "moda.esp",
+    ]
+    assert auto_info["source"] == "loadorder.txt"
+    assert auto_info["mode"] == "auto"
+
+    txt_entries, txt_info = build_load_order(data, plugins, loadorder, mode="plugins_txt")
+    assert [entry.name for entry in txt_entries] == [
+        "skyrim.esm",
+        "update.esm",
+        "moda.esp",
+        "light.esl",
+    ]
+    assert txt_info["source"] == "plugins.txt"
+    assert txt_info["mode"] == "plugins_txt"
+
+    order_entries, order_info = build_load_order(data, plugins, loadorder, mode="loadorder")
+    assert [entry.name for entry in order_entries] == [
+        "skyrim.esm",
+        "update.esm",
+        "light.esl",
+        "moda.esp",
+    ]
+    assert order_info["source"] == "loadorder.txt"
+    assert order_info["mode"] == "loadorder"
+    assert "note" not in order_info
+
+
+def test_load_order_loadorder_mode_falls_back_with_note(tmp_path: Path) -> None:
+    data = tmp_path / "Data"
+    for name in ("Skyrim.esm", "ModA.esp", "Light.esl"):
+        _touch(data, name)
+    plugins = tmp_path / "plugins.txt"
+    plugins.write_text("*Light.esl\n", encoding="utf-8")
+
+    entries, info = build_load_order(data, plugins, None, mode="loadorder")
+
+    assert [entry.name for entry in entries] == ["skyrim.esm", "light.esl"]
+    assert info["source"] == "plugins.txt"
+    assert info["mode"] == "loadorder"
+    assert "note" in info
+    assert "loadorder.txt" in info["note"]
+
+
+def test_load_order_rejects_invalid_mode(tmp_path: Path) -> None:
+    data = tmp_path / "Data"
+    for name in ("Skyrim.esm", "ModA.esp", "Light.esl"):
+        _touch(data, name)
+
+    with pytest.raises(ValueError):
+        build_load_order(data, None, None, mode="bogus")
+
+
+def test_auto_mode_warnings_lists_unstarred_non_esm_entries(tmp_path: Path) -> None:
+    plugins = tmp_path / "plugins.txt"
+    plugins.write_text("*ModA.esp\n", encoding="utf-8")
+    loadorder = tmp_path / "loadorder.txt"
+    loadorder.write_text(
+        "Skyrim.esm\nUpdate.esm\nccTest.esl\nModA.esp\nDev.esp\n", encoding="utf-8"
+    )
+
+    warnings = auto_mode_warnings(plugins, loadorder)
+
+    assert len(warnings) == 1
+    assert "ccTest.esl" in warnings[0]
+    assert "Dev.esp" in warnings[0]
+    assert "Skyrim.esm" not in warnings[0]
+    assert "load_order_mode" in warnings[0]
+    assert auto_mode_warnings(plugins, None) == []
+
+
+def test_config_load_order_mode_default_and_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SKYRIM_MODDING_MCP_HOME", str(tmp_path))
+    (tmp_path / "config.json").write_text(
+        json.dumps({"version": 1, "data_dir": None}), encoding="utf-8"
+    )
+
+    old = config_mod.Config.load()
+    assert old.load_order_mode == "auto"
+
+    old.load_order_mode = "plugins_txt"
+    old.save()
+    assert config_mod.Config.load().load_order_mode == "plugins_txt"
+
+
+def test_engine_configure_load_order_mode_persists_and_rejects_bad_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("SKYRIM_MODDING_MCP_HOME", str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setattr(config_mod, "auto_discover_install", lambda: None)
+    game_dir = tmp_path / "Skyrim Special Edition"
+    _touch(game_dir / "Data", "Skyrim.esm")
+
+    engine = Engine()
+    monkeypatch.setattr(engine, "_begin_index", lambda full=False: False)
+    try:
+        result = engine.configure(
+            game_dir=str(game_dir), load_order_mode="plugins_txt", wait_seconds=0
+        )
+        assert result["loadOrderMode"] == "plugins_txt"
+        assert result["loadOrder"]["mode"] == "plugins_txt"
+        assert config_mod.Config.load().load_order_mode == "plugins_txt"
+
+        stamp_before = engine._compute_stamp()
+        engine.cfg.load_order_mode = "loadorder"
+        assert engine._compute_stamp() != stamp_before
+
+        with pytest.raises(EngineError):
+            engine.configure(load_order_mode="bogus", wait_seconds=0)
+        assert config_mod.Config.load().load_order_mode == "plugins_txt"
+    finally:
+        engine.shutdown()
+
+
+def test_subrecord_preview_compact_rules() -> None:
+    assert _subrecord_preview(b"") == {}
+    assert _subrecord_preview(b"\x05") == {"u8": 5}
+    assert _subrecord_preview(b"\x34\x12") == {"u16": 0x1234}
+    assert _subrecord_preview(b"\x78\x56\x34\x12") == {"u32": 0x12345678}
+    assert _subrecord_preview(b"DA09\x00") == {"text": "DA09"}
+    assert _subrecord_preview(b"hello") == {"text": "hello"}
+
+    long_raw = bytes(range(40))
+    assert _subrecord_preview(long_raw) == {"hex": long_raw[:32].hex() + "..."}
+    long_text = b"A" * 300
+    assert _subrecord_preview(long_text) == {"hex": long_text[:32].hex() + "..."}
+    assert "hex" in _subrecord_preview(b"ab\x00cd")
+    assert "hex" in _subrecord_preview(b"\xff\xfe\xfd")
+
+
+def test_raw_subrecords_from_record_builds_previews() -> None:
+    class FakeSubrecord:
+        def __init__(self, signature: bytes, raw: bytes) -> None:
+            self.signature = signature
+            self.raw_bytes = raw
+
+    class FakeRecord:
+        def __init__(self, subrecords: list[FakeSubrecord]) -> None:
+            self._subrecords = subrecords
+
+        def subrecord_count(self) -> int:
+            return len(self._subrecords)
+
+        def subrecord_at(self, index: int) -> FakeSubrecord:
+            return self._subrecords[index]
+
+    record = FakeRecord(
+        [
+            FakeSubrecord(b"EDID", b"Test\x00"),
+            FakeSubrecord(b"DATA", b"\x01\x00\x00\x00"),
+            FakeSubrecord(b"VMAD", b"\x05\x00\x02\x00"),
+        ]
+    )
+
+    result = _raw_subrecords_from_record(record)
+
+    assert result == [
+        {"signature": "EDID", "size": 5, "text": "Test"},
+        {"signature": "DATA", "size": 4, "u32": 1},
+        {"signature": "VMAD", "size": 4, "u32": 0x00020005},
+    ]
+
+
+def test_model_asset_path_adds_meshes_prefix() -> None:
+    assert (
+        _model_asset_path(r"Architecture\WhiteRun\WRTerrain\WRTreeCircleWater01.nif")
+        == "meshes/architecture/whiterun/wrterrain/wrtreecirclewater01.nif"
+    )
+    assert _model_asset_path("meshes/Effects/Foo.NIF") == "meshes/effects/foo.nif"
+
+
+def test_stamp_encoding_normalizes_tuples_and_lists() -> None:
+    stamp = (
+        "d:\\games\\data",
+        "auto",
+        (("a.esm", 10, 20), ("b.bsa", 3, 4)),
+    )
+    as_lists = [
+        "d:\\games\\data",
+        "auto",
+        [["a.esm", 10, 20], ["b.bsa", 3, 4]],
+    ]
+    encoded = engine_mod._encode_stamp(stamp)
+    assert encoded == engine_mod._encode_stamp(as_lists)
+    assert encoded == '["d:\\\\games\\\\data","auto",[["a.esm",10,20],["b.bsa",3,4]]]'
+    assert engine_mod._decode_stamp(encoded) == stamp
+    assert engine_mod._decode_stamp("not json") is None
+    assert engine_mod._decode_stamp('{"a": 1}') is None
+
+
+def test_engine_warm_start_skips_reconcile_and_persists_stamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("SKYRIM_MODDING_MCP_HOME", str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setattr(config_mod, "auto_discover_install", lambda: None)
+    game_dir = tmp_path / "Skyrim Special Edition"
+    data = game_dir / "Data"
+    _touch(data, "Skyrim.esm")
+
+    calls: list[tuple[bool, list[str]]] = []
+    fail = {"on": False}
+
+    def fake_reconcile(conn, entries, data_dir, progress, full=False):
+        calls.append((full, [entry.name for entry in entries]))
+        if fail["on"]:
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(engine_mod, "reconcile_index", fake_reconcile)
+
+    engine = Engine()
+    try:
+        result = engine.configure(game_dir=str(game_dir), wait_seconds=5)
+        assert result["index_ready"] is True
+        assert len(calls) == 1
+        stamp = engine._compute_stamp()
+        row = engine._db().conn.execute(
+            "SELECT value FROM meta WHERE key = 'source_stamp'"
+        ).fetchone()
+        assert row is not None
+        assert row["value"] == engine_mod._encode_stamp(stamp)
+        assert engine._persisted_stamp() == stamp
+    finally:
+        engine.shutdown()
+
+    calls.clear()
+    warm = Engine()
+    try:
+        warm.start()
+        assert calls == []
+        assert warm._thread is None
+        assert warm.progress.snapshot()["running"] is False
+        assert warm._stamp == warm._compute_stamp()
+        assert warm.status()["indexing"]["running"] is False
+
+        # A new plugin file changes the stamp and starts one reconcile.
+        _touch(data, "Update.esm")
+        warm.start()
+        thread = warm._thread
+        assert thread is not None
+        thread.join(5)
+        assert len(calls) == 1
+        new_stamp = warm._compute_stamp()
+        assert warm._persisted_stamp() == new_stamp
+        assert warm._stamp == new_stamp
+
+        # A fatal reconcile failure keeps the old stamp and retries later.
+        time.sleep(0.01)
+        (data / "Update.esm").write_bytes(b"TES4changed")
+        old_persisted = warm._persisted_stamp()
+        assert old_persisted is not None
+        fail["on"] = True
+        warm.start()
+        assert warm._thread is not None
+        warm._thread.join(5)
+        assert len(calls) == 2
+        assert warm._persisted_stamp() == old_persisted
+        assert warm._stamp is None
+        assert any("boom" in item for item in warm.status()["indexing"]["errors"])
+
+        fail["on"] = False
+        warm.start()
+        assert warm._thread is not None
+        warm._thread.join(5)
+        assert len(calls) == 3
+        assert warm._persisted_stamp() == warm._compute_stamp()
+        assert warm.status()["indexing"]["errors"] == []
+
+        # configure still forces a reconcile when the mode changes.
+        result = warm.configure(load_order_mode="plugins_txt", wait_seconds=5)
+        assert result["index_ready"] is True
+        assert len(calls) == 4
+        assert warm._compute_stamp()[1] == "plugins_txt"
+        assert warm._persisted_stamp() == warm._compute_stamp()
+    finally:
+        warm.shutdown()
+
+
+def _record_bytes(
+    signature: bytes, payload: bytes, form_id: int, flags: int = 0
+) -> bytes:
+    return (
+        struct.pack("<4sIIIHHHH", signature, len(payload), flags, form_id, 0, 0, 0, 0)
+        + payload
+    )
+
+
+def _make_plugin_records(records: list[bytes]) -> bytes:
+    blob = b"".join(records)
+    tes4 = struct.pack("<4sIIIHHHH", b"TES4", 0, 0, 0, 0, 0, 0, 0)
+    group = b"GRUP" + struct.pack("<I", 24 + len(blob)) + b"TEST" + b"\x00" * 12
+    return tes4 + group + blob
+
+
+def _compressed_payload(logical: bytes) -> bytes:
+    return struct.pack("<I", len(logical)) + zlib.compress(logical)
+
+
+def test_bounds_scan_matches_walk_with_compressed_records(tmp_path: Path) -> None:
+    target = 0x0010CC8E
+    pattern = struct.pack("<I", target)
+    hit_payload = b"WNAM" + struct.pack("<H", 4) + pattern
+    duplicate_payload = b"DATA" + pattern + b"TAIL" + pattern
+    records = [
+        _record_bytes(b"TEST", hit_payload, 0x805),
+        # The raw FormID in the record header matches the target, not the payload.
+        _record_bytes(b"QUST", b"DATA\x00\x00\x00\x00", target),
+        _record_bytes(b"REFR", _compressed_payload(duplicate_payload), 0x807, 0x00040000),
+        _record_bytes(
+            b"REFR",
+            _compressed_payload(b"DATA" + struct.pack("<I", 0x14)),
+            0x808,
+            0x00040000,
+        ),
+        _record_bytes(b"TEST", duplicate_payload, 0x809),
+        _record_bytes(b"STAT", b"DATA" + pattern, 0x80A),
+    ]
+    plugin_file = tmp_path / "Test.esp"
+    plugin_file.write_bytes(_make_plugin_records(records))
+    bounds_path = tmp_path / "bounds" / "test.esp.bounds"
+
+    walk_hits, walk_records, walk_error = scan_plugin_references(plugin_file, pattern)
+    fast_hits, fast_records, fast_error = scan_plugin_references(
+        plugin_file, pattern, bounds_path=bounds_path
+    )
+
+    expected = [
+        {"rawFormId": 0x805, "signature": "TEST", "compressed": False},
+        {"rawFormId": 0x807, "signature": "REFR", "compressed": True},
+        {"rawFormId": 0x809, "signature": "TEST", "compressed": False},
+        {"rawFormId": 0x80A, "signature": "STAT", "compressed": False},
+    ]
+    sort_key = lambda hit: hit["rawFormId"]  # noqa: E731
+    assert walk_error is None and fast_error is None
+    assert walk_records == fast_records == 6
+    assert sorted(walk_hits, key=sort_key) == expected
+    assert sorted(fast_hits, key=sort_key) == expected
+    assert bounds_path.is_file()
+
+    for sig, expected_ids in (
+        (b"REFR", [0x807]),
+        (b"QUST", []),
+        (b"TEST", [0x805, 0x809]),
+    ):
+        filtered_walk, _, _ = scan_plugin_references(plugin_file, pattern, sig)
+        filtered_fast, _, _ = scan_plugin_references(
+            plugin_file, pattern, sig, bounds_path=bounds_path
+        )
+        assert sorted(hit["rawFormId"] for hit in filtered_walk) == expected_ids
+        assert sorted(hit["rawFormId"] for hit in filtered_fast) == expected_ids
+
+
+def test_bounds_cache_validates_plugin_stamp_and_version(tmp_path: Path) -> None:
+    target = 0x0010CC8E
+    pattern = struct.pack("<I", target)
+    other_target = 0x0010CC8F
+    other_pattern = struct.pack("<I", other_target)
+    payload = b"WNAM" + struct.pack("<H", 4) + pattern
+    record = _record_bytes(b"TEST", payload, 0x805)
+    plugin_file = tmp_path / "Test.esp"
+    plugin_file.write_bytes(_make_plugin_records([record]))
+    bounds_path = tmp_path / "bounds" / "test.bounds"
+
+    bounds = ensure_bounds(plugin_file, bounds_path)
+    assert bounds.count == 1
+    assert int(bounds.offsets[0]) == 48
+    assert int(bounds.data_starts[0]) == 72
+    assert int(bounds.data_ends[0]) == 72 + len(payload)
+    assert int(bounds.raw_form_ids[0]) == 0x805
+    assert bounds.signature_at(0) == b"TEST"
+    assert bounds.compressed == b"\x00"
+    assert read_bounds(bounds_path, plugin_file) is not None
+
+    # Corrupt or old-version cache files are ignored and rebuilt lazily.
+    header_version_offset = 8
+    raw = bytearray(bounds_path.read_bytes())
+    struct.pack_into("<I", raw, header_version_offset, BOUNDS_VERSION + 99)
+    bounds_path.write_bytes(bytes(raw))
+    assert read_bounds(bounds_path, plugin_file) is None
+    bounds_path.write_bytes(b"not a bounds cache")
+    hits, _, error = scan_plugin_references(
+        plugin_file, pattern, bounds_path=bounds_path
+    )
+    assert error is None
+    assert [hit["rawFormId"] for hit in hits] == [0x805]
+    assert read_bounds(bounds_path, plugin_file) is not None
+
+    # Same-size content change with a new mtime invalidates the cache.
+    plugin_file.write_bytes(
+        _make_plugin_records([_record_bytes(b"TEST", b"WNAM" + struct.pack("<H", 4) + other_pattern, 0x805)])
+    )
+    st = plugin_file.stat()
+    os.utime(plugin_file, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    assert read_bounds(bounds_path, plugin_file) is None
+    hits, _, error = scan_plugin_references(
+        plugin_file, other_pattern, bounds_path=bounds_path
+    )
+    assert error is None
+    assert [hit["rawFormId"] for hit in hits] == [0x805]
+    rebuilt = read_bounds(bounds_path, plugin_file)
+    assert rebuilt is not None
+    assert rebuilt.plugin_mtime_ns == plugin_file.stat().st_mtime_ns
+    assert rebuilt.plugin_size == plugin_file.stat().st_size
+
+    # A size change also invalidates the cache.
+    plugin_file.write_bytes(
+        _make_plugin_records(
+            [record, _record_bytes(b"STAT", b"DATA" + other_pattern, 0x806)]
+        )
+    )
+    assert read_bounds(bounds_path, plugin_file) is None
+    rebuilt_hits, records, error = scan_plugin_references(
+        plugin_file, other_pattern, bounds_path=bounds_path
+    )
+    assert error is None
+    assert records == 2
+    assert sorted(hit["rawFormId"] for hit in rebuilt_hits) == [0x806]
+
+
+def test_bounds_scan_finds_pattern_crossing_search_chunk_boundary(tmp_path: Path) -> None:
+    from skyrim_modding_mcp import references as references_mod
+
+    target = 0x44332211
+    pattern = struct.pack("<I", target)
+    data_start = 24 + 24
+    boundary = references_mod.SEARCH_CHUNK_BYTES
+    offset_in_payload = boundary - data_start - 2
+    payload = b"\x55" * offset_in_payload + pattern + b"\x55" * 64
+    plugin_file = tmp_path / "Big.esp"
+    plugin_file.write_bytes(
+        _make_plugin_records([_record_bytes(b"TEST", payload, 0x805)])
+    )
+    bounds_path = tmp_path / "bounds" / "big.bounds"
+
+    hits, records, error = scan_plugin_references(
+        plugin_file, pattern, bounds_path=bounds_path
+    )
+
+    assert error is None
+    assert records == 1
+    assert hits == [{"rawFormId": 0x805, "signature": "TEST", "compressed": False}]
+
+
+def test_bounds_cache_path_is_stable_per_plugin(tmp_path: Path) -> None:
+    first = bounds_file_path(tmp_path, "Skyrim.esm")
+    assert first == bounds_file_path(tmp_path, "skyrim.esm")
+    assert first.suffix == ".bounds"
+    assert first != bounds_file_path(tmp_path, "Update.esm")
+    assert first.parent == tmp_path

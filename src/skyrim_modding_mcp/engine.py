@@ -21,11 +21,13 @@ from .config import (
     ARCHIVE_SUFFIXES,
     PLUGIN_SUFFIXES,
     Config,
+    bounds_dir,
     config_path,
     extracted_dir,
     index_db_path,
     plugin_list_paths,
     resolve_install,
+    validate_load_order_mode,
 )
 from .ids import (
     archive_key,
@@ -38,11 +40,11 @@ from .ids import (
     safe_relative_parts,
 )
 from .index import PLACED_SIGS, Progress, Store, reconcile_index
-from .loadorder import OrderEntry, build_load_order
+from .loadorder import OrderEntry, auto_mode_warnings, build_load_order
 from .nif import NifError, parse_nif
 from .nif import find_blocks as find_nif_blocks
 from .nif import summarize as summarize_nif
-from .references import scan_plugin_references
+from .references import bounds_file_path, scan_plugin_references
 
 MAX_PLUGIN_HANDLES = 4
 MAX_MEM_FIELDS = 64
@@ -122,8 +124,93 @@ def fields_to_json(named_fields: Any) -> list[dict]:
     return out
 
 
+def _model_asset_path(model: str) -> str:
+    """Return the Data-relative meshes asset path for a record model path."""
+    norm = normalize_asset_path(str(model))
+    if norm.startswith("meshes/"):
+        return norm
+    return "meshes/" + norm
+
+
+def _subrecord_preview(raw: bytes, text_limit: int = 256, hex_limit: int = 32) -> dict:
+    """Return a compact preview for one raw subrecord payload."""
+    size = len(raw)
+    if size == 0:
+        return {}
+    if size == 1:
+        return {"u8": raw[0]}
+    if size == 2:
+        return {"u16": struct.unpack("<H", raw)[0]}
+    if size == 4:
+        return {"u32": struct.unpack("<I", raw)[0]}
+    core = raw.rstrip(b"\x00")
+    if (
+        0 < len(core) <= text_limit
+        and b"\x00" not in core
+        and all(32 <= byte <= 126 or byte in (9, 10, 13) for byte in core)
+    ):
+        return {"text": core.decode("ascii")}
+    hex_text = raw[:hex_limit].hex()
+    if size > hex_limit:
+        hex_text += "..."
+    return {"hex": hex_text}
+
+
+def _raw_subrecords_from_record(record: Any) -> list[dict]:
+    """Build compact previews for all subrecords of one bethkit record."""
+    out: list[dict] = []
+    count = int(record.subrecord_count())
+    for index in range(count):
+        sub = record.subrecord_at(index)
+        signature = sub.signature
+        if isinstance(signature, (bytes, bytearray)):
+            sig = bytes(signature).decode("ascii", "replace")
+        else:
+            sig = str(signature)
+        raw = bytes(sub.raw_bytes)
+        item: dict[str, Any] = {"signature": sig, "size": len(raw)}
+        item.update(_subrecord_preview(raw))
+        out.append(item)
+    return out
+
+
+def _short_error(exc: Exception) -> str:
+    text = " ".join(str(exc).split())
+    return text[:240] if text else type(exc).__name__
+
+
 def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_stamp_value(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return [_normalize_stamp_value(item) for item in value]
+    return value
+
+
+def _tuplize_stamp(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_tuplize_stamp(item) for item in value)
+    return value
+
+
+def _encode_stamp(stamp: Any) -> str:
+    """Serialize a source stamp to normalized compact JSON."""
+    return json.dumps(
+        _normalize_stamp_value(stamp), separators=(",", ":"), sort_keys=True
+    )
+
+
+def _decode_stamp(text: str) -> tuple | None:
+    """Read a persisted source stamp and restore nested tuples."""
+    try:
+        value = json.loads(str(text))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, list):
+        return None
+    return _tuplize_stamp(value)
 
 
 def _name_matches(name: str, terms: list[str]) -> bool:
@@ -133,8 +220,8 @@ def _name_matches(name: str, terms: list[str]) -> bool:
 
 def _iso_time(timestamp: Any) -> str | None:
     try:
-        value = int(timestamp)
-    except (TypeError, ValueError):
+        value = int(float(timestamp))
+    except (TypeError, ValueError, OverflowError):
         return None
     if value < 315532800 or value > 4102444800:  # outside 1980..2100
         return None
@@ -286,7 +373,7 @@ class Engine:
             return ("unconfigured",)
         data_dir = Path(cfg.data_dir)
         if not data_dir.is_dir():
-            return ("missing", str(data_dir).lower())
+            return ("missing", str(data_dir).lower(), cfg.load_order_mode)
         parts: list[tuple] = []
         try:
             for child in data_dir.iterdir():
@@ -317,7 +404,18 @@ class Engine:
                     )
                 except OSError:
                     pass
-        return (str(data_dir).lower(), tuple(sorted(parts)))
+        return (str(data_dir).lower(), cfg.load_order_mode, tuple(sorted(parts)))
+
+    def _persisted_stamp(self) -> tuple | None:
+        try:
+            row = self._db().conn.execute(
+                "SELECT value FROM meta WHERE key = 'source_stamp'"
+            ).fetchone()
+        except Exception:
+            return None
+        if row is None:
+            return None
+        return _decode_stamp(str(row["value"]))
 
     def _begin_index(self, full: bool = False) -> bool:
         with self.lock:
@@ -353,9 +451,16 @@ class Engine:
                 raise EngineError("No Data folder is configured.")
             data_dir = Path(cfg.data_dir)
             plugins_path, loadorder_path = plugin_list_paths(cfg, data_dir)
-            entries, info = build_load_order(data_dir, plugins_path, loadorder_path)
+            entries, info = build_load_order(
+                data_dir, plugins_path, loadorder_path, mode=cfg.load_order_mode
+            )
             writer = Store(index_db_path())
             reconcile_index(writer.conn, entries, data_dir, self.progress, full=full)
+            writer.conn.execute(
+                "INSERT INTO meta(key, value) VALUES('source_stamp', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (_encode_stamp(stamp_snapshot),),
+            )
             try:
                 writer.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 writer.conn.execute("PRAGMA optimize")
@@ -367,6 +472,9 @@ class Engine:
                     self._order_info = info
         except Exception as exc:  # surfaced through status()
             self.progress.add_error(f"index build failed: {type(exc).__name__}: {exc}")
+            with self.lock:
+                if self._stamp == stamp_snapshot:
+                    self._stamp = None
         finally:
             if writer is not None:
                 writer.close()
@@ -392,6 +500,11 @@ class Engine:
             if self._thread is not None and self._thread.is_alive():
                 return
             stamp = self._compute_stamp()
+            if self._stamp is None:
+                persisted = self._persisted_stamp()
+                if persisted is not None and persisted == stamp:
+                    self._stamp = stamp
+                    return
             if stamp != self._stamp:
                 self._stamp = stamp
                 self._begin_index(full=False)
@@ -426,6 +539,7 @@ class Engine:
         data_dir: str | None = None,
         plugins_txt: str | None = None,
         loadorder_txt: str | None = None,
+        load_order_mode: str | None = None,
         full_rebuild: bool = False,
         wait_seconds: float = 20.0,
     ) -> dict:
@@ -461,6 +575,8 @@ class Engine:
                     if not path.is_file():
                         raise EngineError(f"loadorder.txt not found: {path}")
                     cfg.loadorder_txt = str(path.resolve())
+            if load_order_mode is not None:
+                cfg.load_order_mode = validate_load_order_mode(load_order_mode)
         except ValueError as exc:
             raise EngineError(str(exc)) from exc
 
@@ -502,6 +618,7 @@ class Engine:
                 "dataDir": cfg.data_dir,
                 "pluginsTxt": None,
                 "loadorderTxt": None,
+                "loadOrderMode": cfg.load_order_mode,
                 "indexing": self.progress.snapshot(),
             }
             if not configured:
@@ -524,6 +641,16 @@ class Engine:
             archive_row = conn.execute(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(file_count), 0) AS entries FROM archives"
             ).fetchone()
+            cache_row = conn.execute(
+                "SELECT (SELECT COUNT(*) FROM pex_scripts) AS pex_scripts, "
+                "(SELECT COUNT(*) FROM pex_functions) AS pex_functions, "
+                "(SELECT COUNT(*) FROM psc_sources) AS psc_sources, "
+                "(SELECT COUNT(*) FROM nif_cache) AS nif_cache, "
+                "(SELECT COUNT(*) FROM ref_cache) AS ref_cache"
+            ).fetchone()
+            meta_row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'last_indexed_at'"
+            ).fetchone()
             db_path = index_db_path()
             db_size = 0
             for suffix in ("", "-wal"):
@@ -533,20 +660,38 @@ class Engine:
                         db_size += candidate.stat().st_size
                 except OSError:
                     pass
-            out["loadOrder"] = {
+            load_order_out: dict[str, Any] = {
+                "mode": cfg.load_order_mode,
                 "source": info.get("source"),
                 "active": len(entries),
                 "light": int(plugin_row["lights"] or 0),
                 "missing": info.get("missing", []),
+                "enabledInPluginsTxt": int(info.get("enabled_in_plugins_txt", 0)),
             }
+            if info.get("note"):
+                load_order_out["note"] = info["note"]
+            if cfg.load_order_mode == "auto":
+                warnings = auto_mode_warnings(plugins_path, loadorder_path)
+                if warnings:
+                    load_order_out["warnings"] = warnings
+            out["loadOrder"] = load_order_out
             out["index"] = {
                 "plugins": int(plugin_row["n"] or 0),
                 "records": int(plugin_row["records"] or 0),
                 "archives": int(archive_row["n"] or 0),
                 "entries": int(archive_row["entries"] or 0),
+                "pexScripts": int(cache_row["pex_scripts"] or 0),
+                "pexFunctions": int(cache_row["pex_functions"] or 0),
+                "pscSources": int(cache_row["psc_sources"] or 0),
+                "nifCache": int(cache_row["nif_cache"] or 0),
+                "refCache": int(cache_row["ref_cache"] or 0),
                 "dbPath": str(db_path),
                 "dbSizeMb": round(db_size / (1024 * 1024), 1),
             }
+            if meta_row is not None:
+                indexed_at = _iso_time(meta_row["value"])
+                if indexed_at:
+                    out["index"]["lastIndexedAt"] = indexed_at
             if not out["indexing"].get("running") and int(plugin_row["n"] or 0) < len(entries):
                 out["hint"] = (
                     "Index is incomplete. Call skyrim_configure(full_rebuild=True) or "
@@ -566,7 +711,9 @@ class Engine:
             raise EngineError("Server is not configured. Call skyrim_configure(game_dir=...).")
         data_dir = Path(cfg.data_dir)
         plugins_path, loadorder_path = plugin_list_paths(cfg, data_dir)
-        entries, info = build_load_order(data_dir, plugins_path, loadorder_path)
+        entries, info = build_load_order(
+            data_dir, plugins_path, loadorder_path, mode=cfg.load_order_mode
+        )
         self._order, self._order_info = entries, info
         return entries, info
 
@@ -614,8 +761,9 @@ class Engine:
                         "indexed": row is not None,
                     }
                 )
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
+                "mode": info.get("mode"),
                 "source": info.get("source"),
                 "pluginsTxt": info.get("plugins_txt"),
                 "loadorderTxt": info.get("loadorder_txt"),
@@ -623,6 +771,9 @@ class Engine:
                 "count": len(entries),
                 "plugins": plugins,
             }
+            if info.get("note"):
+                out["note"] = info["note"]
+            return out
 
     # ---------------------------------------------------------------- helpers
 
@@ -808,7 +959,7 @@ class Engine:
                 base = self._winner(base_origin, base_object)
                 if base is not None:
                     base_model = base["model_path"]
-                    out["base"] = {
+                    base_out: dict[str, Any] = {
                         "refId": self._format_refid(str(base["origin"]), int(base["object_id"]), rows),
                         "objectId": hex24(int(base["object_id"])),
                         "signature": str(base["signature"]),
@@ -817,7 +968,9 @@ class Engine:
                         "model": base_model,
                     }
                     if base_model:
+                        base_out["modelAssetPath"] = _model_asset_path(str(base_model))
                         model = base_model
+                    out["base"] = base_out
                 else:
                     out["base"] = {
                         "refId": hex32(int(record["base_form_id"])),
@@ -825,6 +978,7 @@ class Engine:
                     }
             if model:
                 out["model"] = str(model)
+                out["modelAssetPath"] = _model_asset_path(str(model))
             return out
 
     def batch_resolve(self, queries: list[str], plugin: str | None = None) -> dict:
@@ -888,7 +1042,7 @@ class Engine:
         finally:
             view.close()
 
-    def _decode_fields(self, winner: dict) -> list[dict]:
+    def _find_record(self, winner: dict) -> tuple[Any, Any]:
         plugin = self._get_plugin(str(winner["plugin"]))
         raw = int(winner["raw_form_id"])
         record = plugin.find_record(raw)
@@ -897,20 +1051,33 @@ class Engine:
                 f"Record {hex32(raw)} is not present in {winner['plugin_display']}. "
                 "The plugin may have changed; retry after the index refresh."
             )
+        return plugin, record
+
+    def _decode_fields(self, winner: dict) -> tuple[list[dict] | None, str | None]:
+        """Decode schema fields. Return (None, error message) on schema failures."""
+        plugin, record = self._find_record(winner)
+        failures: list[str] = []
         try:
             named = self._view_fields(self._semantic(), record)
-        except Exception:
+            return fields_to_json(named), None
+        except Exception as exc:
+            failures.append(_short_error(exc))
+        scoped = None
+        try:
             scoped = bk.SemanticContext.for_plugin(self._schema_pkg, plugin)
-            try:
-                named = self._view_fields(scoped, record)
-            finally:
+            named = self._view_fields(scoped, record)
+            return fields_to_json(named), None
+        except Exception as exc:
+            failures.append(_short_error(exc))
+        finally:
+            if scoped is not None:
                 try:
                     scoped.close()
                 except Exception:
                     pass
-        return fields_to_json(named)
+        return None, failures[0] if failures else "Schema decode failed."
 
-    def _get_fields_full(self, winner: dict) -> list[dict]:
+    def _get_fields_full(self, winner: dict) -> tuple[list[dict] | None, str | None]:
         key = (
             f"fields:{winner['plugin']}:{int(winner['raw_form_id']):08X}:"
             f"{int(winner['plugin_mtime_ns'])}"
@@ -918,17 +1085,19 @@ class Engine:
         cached = self._field_mem.get(key)
         if cached is not None:
             self._field_mem.move_to_end(key)
-            return cached
+            return cached, None
         conn = self._db().conn
         row = conn.execute("SELECT payload FROM object_cache WHERE key = ?", (key,)).fetchone()
         if row is not None:
             try:
                 payload = json.loads(row["payload"])
                 self._remember_fields(key, payload)
-                return payload
+                return payload, None
             except ValueError:
                 pass
-        payload = self._decode_fields(winner)
+        payload, decode_error = self._decode_fields(winner)
+        if payload is None:
+            return None, decode_error
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO object_cache(key, payload, created_at) VALUES(?, ?, ?)",
@@ -937,7 +1106,78 @@ class Engine:
         except Exception:
             pass
         self._remember_fields(key, payload)
-        return payload
+        return payload, None
+
+    def _get_raw_subrecords(self, winner: dict) -> list[dict]:
+        _, record = self._find_record(winner)
+        return _raw_subrecords_from_record(record)
+
+    def _fields_raw_fallback(
+        self,
+        query: Any,
+        ident: dict,
+        record: dict,
+        rows: dict[str, dict],
+        fields: list[str] | None,
+        contains: str | None,
+        max_chars: int,
+        decode_error: str,
+    ) -> dict:
+        subrecords = self._get_raw_subrecords(record)
+        terms = [str(term).strip().lower() for term in (fields or []) if str(term).strip()]
+        if contains and str(contains).strip():
+            terms.append(str(contains).strip().lower())
+        total = len(subrecords)
+        all_signatures = [str(item["signature"]) for item in subrecords]
+        if terms:
+            selected = [
+                item for item in subrecords if _name_matches(str(item["signature"]), terms)
+            ]
+        else:
+            selected = list(subrecords)
+        cap = max(1000, min(int(max_chars), 60000))
+        kept: list[dict] = []
+        omitted: list[str] = []
+        used = 0
+        truncated = False
+        for item in selected:
+            piece = json.dumps(item, ensure_ascii=False)
+            if kept and used + len(piece) > cap:
+                truncated = True
+                omitted.append(str(item["signature"]))
+                continue
+            kept.append(item)
+            used += len(piece) + 2
+        out: dict[str, Any] = {
+            "ok": True,
+            "query": str(query),
+            "refId": self._summary_from_record(
+                ident["match"], ident["origin"], ident["object_id"], record, rows
+            )["refId"],
+            "signature": str(record["signature"]),
+            "editorId": record["editor_id"],
+            "winningPlugin": str(record["plugin_display"]),
+            "schemaDecoded": False,
+            "decodeError": decode_error,
+            "totalFields": total,
+            "matchedFields": len(selected),
+            "returnedFields": len(kept),
+            "subrecords": kept,
+        }
+        if terms and not selected:
+            out["availableSignatures"] = list(dict.fromkeys(all_signatures))
+            out["hint"] = (
+                "No subrecord signature matched. Use one of availableSignatures, "
+                "try another substring, or omit the filter."
+            )
+        elif truncated:
+            out["truncated"] = True
+            out["omittedSubrecords"] = omitted[:40]
+            out["hint"] = (
+                "Response reached max_chars. Pass fields or contains with narrower "
+                "signature substrings or raise max_chars."
+            )
+        return out
 
     def _remember_fields(self, key: str, payload: list[dict]) -> None:
         self._field_mem[key] = payload
@@ -958,7 +1198,18 @@ class Engine:
             ident = self._resolve_identity(query, plugin)
             record = ident["record"]
             rows = self._plugin_rows()
-            payload = self._get_fields_full(record)
+            payload, decode_error = self._get_fields_full(record)
+            if payload is None:
+                return self._fields_raw_fallback(
+                    query,
+                    ident,
+                    record,
+                    rows,
+                    fields,
+                    contains,
+                    max_chars,
+                    decode_error or "Schema decode failed.",
+                )
             terms = [str(term).strip().lower() for term in (fields or []) if str(term).strip()]
             if contains and str(contains).strip():
                 terms.append(str(contains).strip().lower())
@@ -996,6 +1247,7 @@ class Engine:
                 "signature": str(record["signature"]),
                 "editorId": record["editor_id"],
                 "winningPlugin": str(record["plugin_display"]),
+                "schemaDecoded": True,
                 "totalFields": total,
                 "matchedFields": len(selected),
                 "returnedFields": len(kept),
@@ -1133,25 +1385,44 @@ class Engine:
     def asset_resolve(self, path: str) -> dict:
         with self.lock:
             self._require_configured()
-            norm = normalize_asset_path(path)
+            requested = normalize_asset_path(path)
             try:
-                parts = safe_relative_parts(norm)
+                safe_relative_parts(requested)
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
             data_dir = Path(self.cfg.data_dir or "")
-            loose: dict | None = None
-            try:
-                candidate = data_dir.joinpath(*parts)
-                if candidate.is_file():
-                    loose = {"path": str(candidate), "size": int(candidate.stat().st_size)}
-            except OSError:
-                loose = None
             conn = self._db().conn
-            raw_rows = conn.execute(
-                "SELECT a.display_name AS archive_display, e.size FROM entries e JOIN archives a "
-                "ON a.name = e.archive WHERE e.path = ? ORDER BY a.display_name",
-                (norm,),
-            ).fetchall()
+
+            def probe(asset_path: str) -> tuple[tuple[str, ...], dict | None, list]:
+                parts = safe_relative_parts(asset_path)
+                loose_item: dict | None = None
+                try:
+                    candidate = data_dir.joinpath(*parts)
+                    if candidate.is_file():
+                        loose_item = {
+                            "path": str(candidate),
+                            "size": int(candidate.stat().st_size),
+                        }
+                except OSError:
+                    loose_item = None
+                rows = conn.execute(
+                    "SELECT a.display_name AS archive_display, e.size FROM entries e "
+                    "JOIN archives a ON a.name = e.archive WHERE e.path = ? "
+                    "ORDER BY a.display_name",
+                    (asset_path,),
+                ).fetchall()
+                return parts, loose_item, list(rows)
+
+            norm = requested
+            alias_used = False
+            parts, loose, raw_rows = probe(norm)
+            if not loose and not raw_rows and not norm.startswith("meshes/"):
+                alt = "meshes/" + norm
+                alt_parts, alt_loose, alt_rows = probe(alt)
+                if alt_loose or alt_rows:
+                    norm = alt
+                    alias_used = True
+                    parts, loose, raw_rows = alt_parts, alt_loose, alt_rows
             archives = [
                 {"archive": str(row["archive_display"]), "size": int(row["size"])}
                 for row in raw_rows
@@ -1163,6 +1434,8 @@ class Engine:
                 "loose": loose,
                 "archives": archives,
             }
+            if alias_used:
+                out["requestedPath"] = requested
             if not out["found"]:
                 basename = parts[-1]
                 suggestions = conn.execute(
@@ -1181,19 +1454,44 @@ class Engine:
     ) -> dict:
         with self.lock:
             self._require_configured()
-            norm = normalize_asset_path(path)
+            requested = normalize_asset_path(path)
             try:
-                parts = safe_relative_parts(norm)
+                safe_relative_parts(requested)
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
             data_dir = Path(self.cfg.data_dir or "")
             conn = self._db().conn
-            raw_rows = conn.execute(
-                "SELECT e.archive, e.raw_path, e.size, a.display_name AS archive_display, "
-                "a.path AS archive_path FROM entries e JOIN archives a ON a.name = e.archive "
-                "WHERE e.path = ? ORDER BY a.display_name",
-                (norm,),
-            ).fetchall()
+
+            def probe(asset_path: str) -> tuple[tuple[str, ...], list, Path | None]:
+                parts = safe_relative_parts(asset_path)
+                rows = conn.execute(
+                    "SELECT e.archive, e.raw_path, e.size, a.display_name AS archive_display, "
+                    "a.path AS archive_path FROM entries e JOIN archives a ON a.name = e.archive "
+                    "WHERE e.path = ? ORDER BY a.display_name",
+                    (asset_path,),
+                ).fetchall()
+                candidate = data_dir.joinpath(*parts)
+                loose_file: Path | None = None
+                try:
+                    if candidate.is_file():
+                        loose_file = candidate
+                except OSError:
+                    loose_file = None
+                return parts, list(rows), loose_file
+
+            norm = requested
+            alias_used = False
+            parts, raw_rows, loose_candidate = probe(norm)
+            if not raw_rows and loose_candidate is None and not norm.startswith("meshes/"):
+                alt = "meshes/" + norm
+                alt_parts, alt_rows, alt_loose = probe(alt)
+                if alt_rows or alt_loose is not None:
+                    norm = alt
+                    alias_used = True
+                    parts, raw_rows, loose_candidate = alt_parts, alt_rows, alt_loose
+            alias_keys: dict[str, Any] = {"assetPath": norm}
+            if alias_used:
+                alias_keys["requestedPath"] = requested
             chosen: dict | None = None
             if archive:
                 wanted = archive_key(archive)
@@ -1214,25 +1512,26 @@ class Engine:
             else:
                 chosen = dict(raw_rows[0])
 
-            loose_candidate = data_dir.joinpath(*parts)
             if chosen is None:
-                if loose_candidate.is_file():
+                if loose_candidate is not None:
                     return {
                         "ok": True,
                         "source": "loose",
                         "path": str(loose_candidate),
                         "size": int(loose_candidate.stat().st_size),
+                        **alias_keys,
                     }
                 raise EngineError(
                     f"Asset not found as a loose file or in indexed archives: {norm}"
                 )
 
-            if loose_candidate.is_file() and not archive:
+            if loose_candidate is not None and not archive:
                 return {
                     "ok": True,
                     "source": "loose",
                     "path": str(loose_candidate),
                     "size": int(loose_candidate.stat().st_size),
+                    **alias_keys,
                 }
 
             archive_path = Path(str(chosen["archive_path"]))
@@ -1269,28 +1568,56 @@ class Engine:
                 "path": str(destination),
                 "size": len(data),
                 "cached": cached,
+                **alias_keys,
             }
 
     # ------------------------------------------------------------------- nif
 
-    def _load_nif(self, path: str, archive: str | None = None) -> tuple[dict, dict]:
-        norm = normalize_asset_path(path)
+    def _load_nif(
+        self, path: str, archive: str | None = None
+    ) -> tuple[dict, dict, str, str | None]:
+        requested = normalize_asset_path(path)
         try:
-            parts = safe_relative_parts(norm)
+            safe_relative_parts(requested)
         except ValueError as exc:
             raise EngineError(str(exc)) from exc
-        if not norm.endswith(".nif"):
-            raise EngineError(f"Path is not a .nif asset: {norm}")
+        if not requested.endswith(".nif"):
+            raise EngineError(f"Path is not a .nif asset: {requested}")
         data_dir = Path(self.cfg.data_dir or "")
         conn = self._db().conn
-        rows = conn.execute(
-            "SELECT e.archive, e.raw_path, e.size, a.display_name AS archive_display, "
-            "a.path AS archive_path, a.mtime_ns AS archive_mtime_ns "
-            "FROM entries e JOIN archives a ON a.name = e.archive "
-            "WHERE e.path = ? ORDER BY a.display_name",
-            (norm,),
-        ).fetchall()
-        loose_path = data_dir.joinpath(*parts)
+
+        def probe(asset_path: str) -> tuple[tuple[str, ...], list, Path, bool]:
+            parts = safe_relative_parts(asset_path)
+            rows = conn.execute(
+                "SELECT e.archive, e.raw_path, e.size, a.display_name AS archive_display, "
+                "a.path AS archive_path, a.mtime_ns AS archive_mtime_ns "
+                "FROM entries e JOIN archives a ON a.name = e.archive "
+                "WHERE e.path = ? ORDER BY a.display_name",
+                (asset_path,),
+            ).fetchall()
+            loose_file = data_dir.joinpath(*parts)
+            loose_exists = False
+            try:
+                loose_exists = loose_file.is_file()
+            except OSError:
+                loose_exists = False
+            return parts, list(rows), loose_file, loose_exists
+
+        norm = requested
+        requested_path: str | None = None
+        parts, rows, loose_path, loose_exists = probe(norm)
+        if not loose_exists and not rows and not norm.startswith("meshes/"):
+            alt = "meshes/" + norm
+            alt_parts, alt_rows, alt_loose_path, alt_loose_exists = probe(alt)
+            if alt_loose_exists or alt_rows:
+                norm = alt
+                requested_path = requested
+                parts, rows, loose_path, loose_exists = (
+                    alt_parts,
+                    alt_rows,
+                    alt_loose_path,
+                    alt_loose_exists,
+                )
         chosen_loose = False
         chosen_row: dict | None = None
         if archive:
@@ -1308,7 +1635,7 @@ class Engine:
                     f"Archive '{archive}' does not contain {norm}. "
                     f"Available matches: {available or 'none'}."
                 )
-        elif loose_path.is_file():
+        elif loose_exists:
             chosen_loose = True
         elif rows:
             chosen_row = dict(rows[0])
@@ -1339,7 +1666,7 @@ class Engine:
         if cached is not None:
             self._nif_mem.move_to_end(cache_key)
             parsed, cached_source = cached
-            return parsed, dict(cached_source)
+            return parsed, dict(cached_source), norm, requested_path
         row = conn.execute(
             "SELECT payload FROM nif_cache WHERE key = ?", (cache_key,)
         ).fetchone()
@@ -1347,7 +1674,7 @@ class Engine:
             try:
                 parsed = json.loads(row["payload"])
                 self._remember_nif(cache_key, parsed, source)
-                return parsed, source
+                return parsed, source, norm, requested_path
             except ValueError:
                 pass
 
@@ -1385,7 +1712,7 @@ class Engine:
         except Exception:
             pass
         self._remember_nif(cache_key, parsed, source)
-        return parsed, source
+        return parsed, source, norm, requested_path
 
     def _remember_nif(self, key: str, parsed: dict, source: dict) -> None:
         self._nif_mem[key] = (parsed, dict(source))
@@ -1396,11 +1723,11 @@ class Engine:
     def nif_summary(self, path: str, archive: str | None = None) -> dict:
         with self.lock:
             self._require_configured()
-            parsed, source = self._load_nif(path, archive)
+            parsed, source, resolved_path, requested_path = self._load_nif(path, archive)
             summary = summarize_nif(parsed)
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
-                "path": normalize_asset_path(path),
+                "path": resolved_path,
                 "source": source,
                 "format": summary["format"],
                 "blockCounts": summary["blockCounts"],
@@ -1409,6 +1736,9 @@ class Engine:
                 "controllers": summary["controllers"],
                 "shaders": summary["shaders"],
             }
+            if requested_path is not None:
+                out["requestedPath"] = requested_path
+            return out
 
     def nif_query(
         self,
@@ -1420,14 +1750,14 @@ class Engine:
     ) -> dict:
         with self.lock:
             self._require_configured()
-            parsed, source = self._load_nif(path, archive)
+            parsed, source, resolved_path, requested_path = self._load_nif(path, archive)
             result = find_nif_blocks(
                 parsed, block_type=block_type, limit=limit, max_chars=max_chars
             )
             fmt = parsed.get("format", {})
             out: dict[str, Any] = {
                 "ok": True,
-                "path": normalize_asset_path(path),
+                "path": resolved_path,
                 "source": source,
                 "format": {
                     "version": fmt.get("version"),
@@ -1435,6 +1765,8 @@ class Engine:
                     "roots": fmt.get("roots"),
                 },
             }
+            if requested_path is not None:
+                out["requestedPath"] = requested_path
             out.update(result)
             return out
 
@@ -2011,6 +2343,43 @@ class Engine:
             "subrecords": subrecords,
         }
 
+    def _scan_reference_plugins(
+        self,
+        plugin_rows: list[dict],
+        target_origin: str,
+        target_object: int,
+        sig_filter: bytes | None,
+    ) -> tuple[list[tuple[dict, list[dict], int]], int, int, list[str]]:
+        """Scan plugin files for the target bytes without holding self.lock."""
+        bounds_root = bounds_dir()
+        scans: list[tuple[dict, list[dict], int]] = []
+        total_records_scanned = 0
+        scanned_plugins = 0
+        warnings: list[str] = []
+        for prow in plugin_rows:
+            pname = str(prow["name"])
+            masters = [str(master).lower() for master in json.loads(prow["masters"] or "[]")]
+            if pname == target_origin:
+                high = len(masters)
+            elif target_origin in masters:
+                high = masters.index(target_origin)
+            else:
+                continue
+            raw_target = ((high & 0xFF) << 24) | (target_object & 0xFFFFFF)
+            pattern = struct.pack("<I", raw_target)
+            hits, scanned, error = scan_plugin_references(
+                Path(str(prow["path"])),
+                pattern,
+                sig_filter,
+                bounds_path=bounds_file_path(bounds_root, pname),
+            )
+            total_records_scanned += scanned
+            scanned_plugins += 1
+            if error:
+                warnings.append(f"{prow['display_name']}: {error}")
+            scans.append((prow, hits, raw_target))
+        return scans, total_records_scanned, scanned_plugins, warnings
+
     def find_references(
         self,
         query: Any,
@@ -2076,163 +2445,166 @@ class Engine:
                 except ValueError:
                     payload = None
 
-            if payload is None:
-                results_map: dict[tuple[str, int], dict] = {}
-                total_records_scanned = 0
-                scanned_plugins = 0
-                warnings: list[str] = []
-                for prow in plugin_rows:
-                    pname = str(prow["name"])
-                    masters = [
-                        str(master).lower() for master in json.loads(prow["masters"] or "[]")
-                    ]
-                    if pname == target_origin:
-                        high = len(masters)
-                    elif target_origin in masters:
-                        high = masters.index(target_origin)
-                    else:
-                        continue
-                    raw_target = ((high & 0xFF) << 24) | (target_object & 0xFFFFFF)
-                    pattern = struct.pack("<I", raw_target)
-                    hits, scanned, error = scan_plugin_references(
-                        Path(str(prow["path"])), pattern, sig_filter
-                    )
-                    total_records_scanned += scanned
-                    scanned_plugins += 1
-                    if error:
-                        warnings.append(f"{prow['display_name']}: {error}")
-                    seen_fids: set[int] = set()
-                    for hit in hits:
-                        raw_fid = int(hit["rawFormId"])
-                        if raw_fid in seen_fids:
-                            continue
-                        seen_fids.add(raw_fid)
-                        info = self._describe_reference(prow, raw_fid, raw_target)
-                        identity = (info["origin"], int(info["object"]))
-                        entry = results_map.get(identity)
-                        if entry is None:
-                            entry = {
-                                "origin": info["origin"],
-                                "object": int(info["object"]),
-                                "hits": {},
-                                "maxLoad": -1,
-                            }
-                            results_map[identity] = entry
-                        hit_entry = entry["hits"].get(pname)
-                        if hit_entry is None:
-                            hit_entry = {"plugin": str(prow["display_name"])}
-                            entry["hits"][pname] = hit_entry
-                        fields_list = hit_entry.setdefault("fields", [])
-                        for path in info["fields"]:
-                            if path not in fields_list and len(fields_list) < 12:
-                                fields_list.append(path)
-                        sub_list = hit_entry.setdefault("subrecords", [])
-                        for sr in info["subrecords"]:
-                            if sr not in sub_list and len(sub_list) < 12:
-                                sub_list.append(sr)
-                        entry["maxLoad"] = max(entry["maxLoad"], int(prow["load_index"]))
-
-                built: list[tuple[tuple, dict]] = []
-                for entry in results_map.values():
-                    origin_key = str(entry["origin"])
-                    object_id = int(entry["object"])
-                    winner = self._winner(origin_key, object_id)
-                    hits_sorted = sorted(
-                        entry["hits"].values(),
-                        key=lambda item: str(item["plugin"]).lower(),
-                    )
-                    clean_hits: list[dict] = []
-                    for hit in hits_sorted:
-                        item_hit: dict[str, Any] = {"plugin": hit["plugin"]}
-                        if hit.get("fields"):
-                            item_hit["fields"] = hit["fields"]
-                        if hit.get("subrecords"):
-                            item_hit["subrecords"] = hit["subrecords"]
-                        clean_hits.append(item_hit)
-                    signature_name = (
-                        str(winner["signature"])
-                        if winner is not None
-                        else str(rows_map.get(origin_key, {}).get("signature", ""))
-                    )
-                    item: dict[str, Any] = {
-                        "refId": self._format_refid(origin_key, object_id, rows_map),
-                        "objectId": hex24(object_id),
-                        "signature": signature_name,
-                        "editorId": winner["editor_id"] if winner is not None else None,
-                    }
-                    definition_name = str(
-                        rows_map.get(origin_key, {}).get("display_name") or origin_key
-                    )
-                    winning_name = (
-                        str(winner["plugin_display"]) if winner is not None else definition_name
-                    )
-                    item["winningPlugin"] = winning_name
-                    if definition_name != winning_name:
-                        item["definitionPlugin"] = definition_name
-                    item["hits"] = clean_hits
-                    sort_key = (
-                        -int(entry["maxLoad"]),
-                        signature_name,
-                        str(item["editorId"] or "").lower(),
-                        object_id,
-                    )
-                    built.append((sort_key, item))
-                built.sort(key=lambda pair: pair[0])
-                all_items = [item for _, item in built]
-                payload = {
-                    "totalMatched": len(all_items),
-                    "results": all_items[:3000],
-                    "storedTruncated": len(all_items) > 3000,
-                    "scannedPlugins": scanned_plugins,
-                    "scannedRecords": total_records_scanned,
-                    "warnings": warnings[:20],
-                }
-                try:
-                    conn.execute("DELETE FROM ref_cache WHERE cache_key LIKE ?", (prefix + "%",))
-                    conn.execute(
-                        "INSERT OR REPLACE INTO ref_cache(cache_key, payload, created_at) "
-                        "VALUES(?, ?, ?)",
-                        (
-                            cache_key,
-                            json.dumps(payload, ensure_ascii=False),
-                            time.time(),
-                        ),
-                    )
-                except Exception:
-                    pass
-
-            cap = max(1, min(int(limit), 100))
-            all_results = payload.get("results", [])
-            selected = all_results[:cap]
-            truncated = bool(payload.get("storedTruncated")) or int(
-                payload.get("totalMatched", 0)
-            ) > len(selected)
-            target_out = {
-                key: summary[key]
-                for key in (
-                    "refId",
-                    "signature",
-                    "editorId",
-                    "definitionPlugin",
-                    "winningPlugin",
-                    "loadIndex",
+        if payload is None:
+            scans, total_records_scanned, scanned_plugins, warnings = (
+                self._scan_reference_plugins(
+                    plugin_rows, target_origin, target_object, sig_filter
                 )
-                if key in summary
-            }
-            out: dict[str, Any] = {
-                "ok": True,
-                "target": target_out,
-                "referencedBy": {
-                    "totalMatched": int(payload.get("totalMatched", 0)),
-                    "returned": len(selected),
-                    "truncated": truncated,
-                    "results": selected,
-                },
-                "scanned": {
-                    "plugins": int(payload.get("scannedPlugins", 0)),
-                    "records": int(payload.get("scannedRecords", 0)),
-                },
-            }
-            if payload.get("warnings"):
-                out["warnings"] = payload["warnings"]
-            return out
+            )
+            with self.lock:
+                self._require_configured()
+                conn = self._db().conn
+                payload = None
+                cached_row = conn.execute(
+                    "SELECT payload FROM ref_cache WHERE cache_key = ?", (cache_key,)
+                ).fetchone()
+                if cached_row is not None:
+                    try:
+                        payload = json.loads(cached_row["payload"])
+                    except ValueError:
+                        payload = None
+                if payload is None:
+                    results_map: dict[tuple[str, int], dict] = {}
+                    for prow, hits, raw_target in scans:
+                        pname = str(prow["name"])
+                        seen_fids: set[int] = set()
+                        for hit in hits:
+                            raw_fid = int(hit["rawFormId"])
+                            if raw_fid in seen_fids:
+                                continue
+                            seen_fids.add(raw_fid)
+                            info = self._describe_reference(prow, raw_fid, raw_target)
+                            identity = (info["origin"], int(info["object"]))
+                            entry = results_map.get(identity)
+                            if entry is None:
+                                entry = {
+                                    "origin": info["origin"],
+                                    "object": int(info["object"]),
+                                    "hits": {},
+                                    "maxLoad": -1,
+                                }
+                                results_map[identity] = entry
+                            hit_entry = entry["hits"].get(pname)
+                            if hit_entry is None:
+                                hit_entry = {"plugin": str(prow["display_name"])}
+                                entry["hits"][pname] = hit_entry
+                            fields_list = hit_entry.setdefault("fields", [])
+                            for path in info["fields"]:
+                                if path not in fields_list and len(fields_list) < 12:
+                                    fields_list.append(path)
+                            sub_list = hit_entry.setdefault("subrecords", [])
+                            for sr in info["subrecords"]:
+                                if sr not in sub_list and len(sub_list) < 12:
+                                    sub_list.append(sr)
+                            entry["maxLoad"] = max(
+                                entry["maxLoad"], int(prow["load_index"])
+                            )
+
+                    built: list[tuple[tuple, dict]] = []
+                    for entry in results_map.values():
+                        origin_key = str(entry["origin"])
+                        object_id = int(entry["object"])
+                        winner = self._winner(origin_key, object_id)
+                        hits_sorted = sorted(
+                            entry["hits"].values(),
+                            key=lambda item: str(item["plugin"]).lower(),
+                        )
+                        clean_hits: list[dict] = []
+                        for hit in hits_sorted:
+                            item_hit: dict[str, Any] = {"plugin": hit["plugin"]}
+                            if hit.get("fields"):
+                                item_hit["fields"] = hit["fields"]
+                            if hit.get("subrecords"):
+                                item_hit["subrecords"] = hit["subrecords"]
+                            clean_hits.append(item_hit)
+                        signature_name = (
+                            str(winner["signature"])
+                            if winner is not None
+                            else str(rows_map.get(origin_key, {}).get("signature", ""))
+                        )
+                        item: dict[str, Any] = {
+                            "refId": self._format_refid(origin_key, object_id, rows_map),
+                            "objectId": hex24(object_id),
+                            "signature": signature_name,
+                            "editorId": winner["editor_id"] if winner is not None else None,
+                        }
+                        definition_name = str(
+                            rows_map.get(origin_key, {}).get("display_name") or origin_key
+                        )
+                        winning_name = (
+                            str(winner["plugin_display"])
+                            if winner is not None
+                            else definition_name
+                        )
+                        item["winningPlugin"] = winning_name
+                        if definition_name != winning_name:
+                            item["definitionPlugin"] = definition_name
+                        item["hits"] = clean_hits
+                        sort_key = (
+                            -int(entry["maxLoad"]),
+                            signature_name,
+                            str(item["editorId"] or "").lower(),
+                            object_id,
+                        )
+                        built.append((sort_key, item))
+                    built.sort(key=lambda pair: pair[0])
+                    all_items = [item for _, item in built]
+                    payload = {
+                        "totalMatched": len(all_items),
+                        "results": all_items[:3000],
+                        "storedTruncated": len(all_items) > 3000,
+                        "scannedPlugins": scanned_plugins,
+                        "scannedRecords": total_records_scanned,
+                        "warnings": warnings[:20],
+                    }
+                    try:
+                        conn.execute(
+                            "DELETE FROM ref_cache WHERE cache_key LIKE ?", (prefix + "%",)
+                        )
+                        conn.execute(
+                            "INSERT OR REPLACE INTO ref_cache(cache_key, payload, created_at) "
+                            "VALUES(?, ?, ?)",
+                            (
+                                cache_key,
+                                json.dumps(payload, ensure_ascii=False),
+                                time.time(),
+                            ),
+                        )
+                    except Exception:
+                        pass
+
+        cap = max(1, min(int(limit), 100))
+        all_results = payload.get("results", [])
+        selected = all_results[:cap]
+        truncated = bool(payload.get("storedTruncated")) or int(
+            payload.get("totalMatched", 0)
+        ) > len(selected)
+        target_out = {
+            key: summary[key]
+            for key in (
+                "refId",
+                "signature",
+                "editorId",
+                "definitionPlugin",
+                "winningPlugin",
+                "loadIndex",
+            )
+            if key in summary
+        }
+        out: dict[str, Any] = {
+            "ok": True,
+            "target": target_out,
+            "referencedBy": {
+                "totalMatched": int(payload.get("totalMatched", 0)),
+                "returned": len(selected),
+                "truncated": truncated,
+                "results": selected,
+            },
+            "scanned": {
+                "plugins": int(payload.get("scannedPlugins", 0)),
+                "records": int(payload.get("scannedRecords", 0)),
+            },
+        }
+        if payload.get("warnings"):
+            out["warnings"] = payload["warnings"]
+        return out
