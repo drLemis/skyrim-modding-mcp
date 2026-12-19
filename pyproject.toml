@@ -1,0 +1,26 @@
+[project]
+name = "skyrim-object-mcp"
+version = "0.1.0"
+description = "Indexed MCP server for Skyrim SE object data, plugin records, and BSA archive lookup."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "bethkit>=2.6.2",
+    "mcp>=2.4.0",
+]
+
+[project.scripts]
+skyrim-object-mcp = "skyrim_object_mcp.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/skyrim_object_mcp"]
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
