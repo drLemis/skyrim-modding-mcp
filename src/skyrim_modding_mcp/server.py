@@ -29,6 +29,7 @@ Workflow:
 5. skyrim_find_assets, skyrim_asset_resolve, and skyrim_asset_extract work with loose files and BSA archive entries by path. They never return file bytes.
 6. skyrim_nif_summary and skyrim_nif_query decode NIF materials and animation controllers from a record model path. Use them for mesh-driven values such as UV scroll keys, shader UV scale, and texture lists.
 7. skyrim_script_info, skyrim_find_scripts, skyrim_script_source, and skyrim_search_scripts cover compiled Papyrus metadata and loose .psc source text. Use them for script properties, function signatures, events, call targets, and source examples.
+8. skyrim_find_references answers "who uses this FormID": it scans active plugin records for fields and subrecords that contain the target FormID and returns the referencing records grouped with their field paths. Use signature to narrow results to one referencing record type such as QUST or REFR.
 
 Papyrus notes:
 - skyrim_script_info reads an indexed compiled .pex: parent, properties, variables, states, functions, params, native flags, call targets, and source line ranges. It does not need to re-extract the script.
@@ -65,7 +66,7 @@ async def lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
 
 
 mcp = MCPServer(
-    "skyrim-objects",
+    "skyrim-modding",
     version=__version__,
     instructions=INSTRUCTIONS,
     lifespan=lifespan,
@@ -393,6 +394,29 @@ def skyrim_search_scripts(
             case_sensitive=case_sensitive,
             regex=regex,
             limit=limit,
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_find_references(
+    ctx: Context[AppContext],
+    query: str,
+    plugin: str | None = None,
+    signature: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Find active plugin records that reference a target RefID, FormID, or exact EditorID.
+
+    query accepts the same forms as skyrim_resolve: a console RefID or FormID in hex, an exact EditorID, or plugin:FormID. plugin names the origin plugin for a local object id.
+    signature limits results to referencing records of one four-letter type, for example QUST for quests, REFR for placed references, or WEAP for weapons.
+    Each result is grouped by referencing record and lists the plugins that contain it, semantic field paths where the schema decodes them, and raw subrecord signatures such as VMAD or Conditions.
+    The first cold call scans the active plugin files and can take a few seconds. Results are cached in SQLite until a plugin file or load order changes.
+    """
+    return _call(
+        ctx,
+        lambda engine: engine.find_references(
+            query, plugin=plugin, signature=signature, limit=limit
         ),
     )
 

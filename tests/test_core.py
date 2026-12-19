@@ -8,14 +8,16 @@ from pathlib import Path
 import bethkit as bk
 import pytest
 
-from skyrim_object_mcp import config as config_mod
-from skyrim_object_mcp.engine import (
+from skyrim_modding_mcp import config as config_mod
+from skyrim_modding_mcp.engine import (
     Engine,
     EngineError,
+    _collect_formid_paths,
     _collect_nested_matches,
     fields_to_json,
 )
-from skyrim_object_mcp.ids import (
+from skyrim_modding_mcp.references import scan_plugin_references
+from skyrim_modding_mcp.ids import (
     hex24,
     hex32,
     normalize_asset_path,
@@ -24,11 +26,11 @@ from skyrim_object_mcp.ids import (
     plugin_key,
     safe_relative_parts,
 )
-from skyrim_object_mcp.loadorder import build_load_order
-from skyrim_object_mcp.pex import PexError, parse_pex
-from skyrim_object_mcp.nif import NifError, parse_nif
-from skyrim_object_mcp.nif import find_blocks as find_nif_blocks
-from skyrim_object_mcp.nif import summarize as summarize_nif
+from skyrim_modding_mcp.loadorder import build_load_order
+from skyrim_modding_mcp.pex import PexError, parse_pex
+from skyrim_modding_mcp.nif import NifError, parse_nif
+from skyrim_modding_mcp.nif import find_blocks as find_nif_blocks
+from skyrim_modding_mcp.nif import summarize as summarize_nif
 
 
 def _sized(text: str) -> bytes:
@@ -459,8 +461,64 @@ def test_parse_pex_rejects_invalid_data() -> None:
         parse_pex(struct.pack(">IBBHQ", 0xFA57C0DE, 9, 0, 1, 0) + b"\x00" * 32)
 
 
+def test_collect_formid_paths_finds_typed_formids() -> None:
+    target = 0x0010CC8E
+    named = [
+        bk.NamedField(name="Editor ID", value="Test"),
+        bk.NamedField(
+            name="Water",
+            value=bk.TypedFormId(raw=target, allowed_sigs=(b"WATR",)),
+        ),
+        bk.NamedField(
+            name="Conditions",
+            value=[
+                bk.NamedField(
+                    name="Entry",
+                    value=[
+                        bk.NamedField(
+                            name="Value",
+                            value=bk.TypedFormId(raw=target, allowed_sigs=(b"WATR",)),
+                        ),
+                        bk.NamedField(
+                            name="Other",
+                            value=bk.TypedFormId(raw=0x00000014, allowed_sigs=(b"REFR",)),
+                        ),
+                    ],
+                )
+            ],
+        ),
+    ]
+    hits = _collect_formid_paths(named, target)
+    assert hits == ["Water", "Conditions / Entry / Value"]
+
+
+def _make_plugin_with_reference(payload: bytes, form_id: int = 0x800) -> bytes:
+    tes4 = struct.pack("<4sIIIHHHH", b"TES4", 0, 0, 0, 0, 0, 0, 0)
+    record = struct.pack("<4sIIIHHHH", b"TEST", len(payload), 0, form_id, 0, 0, 0, 0) + payload
+    group_size = 24 + len(record)
+    group = b"GRUP" + struct.pack("<I", group_size) + b"TEST" + b"\x00" * 12
+    return tes4 + group + record
+
+
+def test_scan_plugin_references_finds_matching_record(tmp_path: Path) -> None:
+    target = 0x0010CC8E
+    payload = b"WNAM" + struct.pack("<H", 4) + struct.pack("<I", target)
+    plugin_file = tmp_path / "Test.esp"
+    plugin_file.write_bytes(_make_plugin_with_reference(payload, 0x805))
+
+    hits, scanned, error = scan_plugin_references(plugin_file, struct.pack("<I", target))
+    assert error is None
+    assert scanned == 1
+    assert hits == [{"rawFormId": 0x805, "signature": "TEST", "compressed": False}]
+
+    filtered, _, _ = scan_plugin_references(plugin_file, struct.pack("<I", target), b"QUST")
+    assert filtered == []
+    misses, _, _ = scan_plugin_references(plugin_file, struct.pack("<I", 0x00000014))
+    assert misses == []
+
+
 def test_engine_status_when_unconfigured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("SKYRIM_OBJECT_MCP_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("SKYRIM_MODDING_MCP_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(config_mod, "auto_discover_install", lambda: None)
     engine = Engine()
     try:
@@ -478,7 +536,7 @@ def test_engine_configure_persists_paths_without_indexing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
-    monkeypatch.setenv("SKYRIM_OBJECT_MCP_HOME", str(home))
+    monkeypatch.setenv("SKYRIM_MODDING_MCP_HOME", str(home))
     monkeypatch.setattr(config_mod, "auto_discover_install", lambda: None)
     game_dir = tmp_path / "Skyrim Special Edition"
     _touch(game_dir / "Data", "Skyrim.esm")

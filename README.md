@@ -1,4 +1,4 @@
-# skyrim-object-mcp
+# skyrim-modding-mcp
 
 An MCP server that answers Skyrim Special Edition object-data questions from a local SQLite index.
 It resolves console RefIDs, decodes named plugin record fields, and finds or extracts BSA entries by path.
@@ -22,14 +22,14 @@ Agent calls become small indexed lookups.
 ```powershell
 cd skyrim-modding-mcp
 uv sync
-uv run skyrim-object-mcp
+uv run skyrim-modding-mcp
 ```
 
 The server uses MCP over stdio.
 Register it in `opencode.jsonc` under `mcp`:
 
 ```jsonc
-"skyrim-objects": {
+"skyrim-modding": {
   "type": "local",
   "command": [
     "skyrim-modding-mcp.exe"
@@ -49,7 +49,7 @@ The entry is already added to `opencode.jsonc`.
    {"game_dir": "C:\\Games\\Skyrim Special Edition"}
    ```
 
-   The server saves the path to `~/.skyrim-object-mcp/config.json` for later sessions.
+   The server saves the path to `~/.skyrim-modding-mcp/config.json` for later sessions.
 3. If `indexing.running` is true, wait and call `skyrim_status` again. Lookups work against indexed data while the build runs.
 
 Discovery order on a new machine:
@@ -61,7 +61,7 @@ Discovery order on a new machine:
 `plugins.txt` and `loadorder.txt` are found in `%LOCALAPPDATA%\Skyrim Special Edition\` or the Data folder.
 Pass `plugins_txt` or `loadorder_txt` to `skyrim_configure` to override them. Pass `""` to clear an override.
 
-Home folder defaults to `~/.skyrim-object-mcp`. Set `SKYRIM_OBJECT_MCP_HOME` to change it.
+Home folder defaults to `~/.skyrim-modding-mcp`. Set `SKYRIM_MODDING_MCP_HOME` to change it.
 The cache lives in `cache/index.sqlite3`. Extracted archive entries go to `cache/extracted/`.
 
 ## Load order rules
@@ -93,6 +93,7 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 | `skyrim_find_scripts` | Search compiled scripts by name substring, `extends` class (includes transitive subclasses), defined function, property name, or call target substring. |
 | `skyrim_script_source` | Return bounded numbered lines from one loose `.psc` source file. |
 | `skyrim_search_scripts` | Search loose `.psc` source text for a literal string or regular expression and return path, line, and matching line. |
+| `skyrim_find_references` | Reverse lookup: find active plugin records that reference a target RefID, FormID, or EditorID, grouped by referencing record with field paths and raw subrecord signatures. Optional `signature` filter. |
 
 FormID input accepts `000EBEBF`, `0x0010CC8E`, `Skyrim.esm:0x0EBEBF`, or `FormID: 0xFE00083F`.
 Pass `plugin="Skyrim.esm"` with a local object id such as `0x0EBEBF`.
@@ -285,6 +286,61 @@ Use the source tools together with the metadata tools.
 - Source text tools need loose `.psc` files under Data. Archives with compiled scripts alone still get full metadata tools.
 - If an archive, loose script, or source file changes, the next background reconcile updates only that source.
 
+## Reverse references
+
+`skyrim_find_references(query, plugin=None, signature=None, limit=50)` finds records in the active load order that reference a target.
+`query` accepts the same inputs as `skyrim_resolve`: a console RefID or FormID in hex, an exact EditorID, or `plugin:FormID`.
+`signature` limits results to one referencing record type, for example `QUST`, `REFR`, or `WEAP`.
+
+How the scan works:
+1. Resolve the target to its defining plugin and object id.
+2. For each active plugin that lists that plugin as a master or owns the object, build the exact 32-bit FormID encoding that plugin uses for the target.
+3. Walk the plugin container record by record with a small pure-Python reader. Group headers and record headers come from `struct`. Each record payload is searched with `mmap.find`. Compressed records are decompressed with `zlib` first.
+4. For each matching record, decode subrecords and, when the schema supports the record, named fields. Semantic hits report paths such as `Water` or `Water Type` where the field holds the exact FormID. Raw hits list subrecord signatures such as `VMAD`, `NAM2`, `WNAM`, or `NAME`.
+
+Each result groups all plugin copies of one referencing record:
+
+```json
+{
+  "target": {"refId": "0x0010CC8E", "signature": "WATR", "editorId": "DefaultWaterKatariahWorld"},
+  "referencedBy": {
+    "totalMatched": 2,
+    "results": [
+      {
+        "refId": "0x000C350D",
+        "signature": "WRLD",
+        "editorId": "KatariahWorld",
+        "winningPlugin": "unofficial skyrim special edition patch.esp",
+        "hits": [
+          {"plugin": "Skyrim.esm", "subrecords": ["NAM2"]},
+          {"plugin": "unofficial skyrim special edition patch.esp", "fields": ["Water"], "subrecords": ["NAM2"]}
+        ]
+      },
+      {
+        "refId": "0x00106E56",
+        "signature": "ACTI",
+        "editorId": "Water2048KatariahWorld",
+        "hits": [{"plugin": "Skyrim.esm", "fields": ["Water Type"], "subrecords": ["WNAM"]}]
+      }
+    ]
+  }
+}
+```
+
+Other verified examples:
+- `skyrim_find_references("0x000EBEB5", signature="REFR")` returns only `FXNecroTendrilRingRef` with field `Base` and subrecord `NAME`.
+- `skyrim_find_references("000EBEBF")` returns quest `DA09` with `VMAD` hits in `Skyrim.esm`, `Update.esm`, and the unofficial patch.
+
+Performance and cache:
+- A cold scan walks about 1.25 million records. It took 5 to 10 seconds on the reference machine, depending on file cache state.
+- Results are cached in the `ref_cache` table, keyed by target, signature filter, and a hash of plugin sizes, mtimes, load order, and master lists. A warm repeat took about 2 ms.
+- The stored result list holds up to 3,000 referencing records before it reports a truncation.
+
+Limits:
+- The scanner covers active plugins in the load order. It does not scan inactive plugins or BSA contents.
+- When the schema decoder rejects a record, the reply still lists raw subrecord signatures for every matching record.
+- Very small object ids could rarely match raw bytes inside non-FormID binary arrays. Check `fields` and `subrecords` before you trust a raw-only hit.
+
 ## Indexing, cache, and speed
 
 The index stores these SQLite tables:
@@ -295,6 +351,7 @@ The index stores these SQLite tables:
 - `nif_cache`: parsed NIF data keyed by asset path and archive mtime plus entry identity, or loose file mtime.
 - `pex_sources`, `pex_scripts`, `pex_functions`, `pex_properties`, `pex_variables`: compiled Papyrus script metadata from archives and loose files.
 - `psc_sources`: loose `.psc` source text with path, file name, size, and mtime for bounded reading and text search.
+- `ref_cache`: cached reverse-reference scan results keyed by target identity, signature filter, and plugin stamp hash.
 
 Rebuild rules:
 - Each plugin or archive is checked by size and mtime in nanoseconds. Unchanged files are skipped.
@@ -328,5 +385,5 @@ uv run pytest -q
 uv run python tests/smoke_skyrim.py "C:\Games\Skyrim Special Edition"
 ```
 
-The smoke script uses a temporary home folder when `SKYRIM_OBJECT_MCP_HOME` is unset and leaves the real config untouched.
-Set `SKYRIM_OBJECT_MCP_HOME` to test the real home cache.
+The smoke script uses a temporary home folder when `SKYRIM_MODDING_MCP_HOME` is unset and leaves the real config untouched.
+Set `SKYRIM_MODDING_MCP_HOME` to test the real home cache.

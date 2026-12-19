@@ -3,7 +3,7 @@
 Usage:
     uv run python tests/smoke_skyrim.py "C:\\Games\\Skyrim Special Edition"
 
-This script uses SKYRIM_OBJECT_MCP_HOME when set. Without it, the script uses a
+This script uses SKYRIM_MODDING_MCP_HOME when set. Without it, the script uses a
 temporary home folder and leaves your real config untouched.
 """
 
@@ -16,10 +16,10 @@ import tempfile
 import time
 from pathlib import Path
 
-if "SKYRIM_OBJECT_MCP_HOME" not in os.environ:
-    os.environ["SKYRIM_OBJECT_MCP_HOME"] = tempfile.mkdtemp(prefix="skyrim-mcp-smoke-")
+if "SKYRIM_MODDING_MCP_HOME" not in os.environ:
+    os.environ["SKYRIM_MODDING_MCP_HOME"] = tempfile.mkdtemp(prefix="skyrim-mcp-smoke-")
 
-from skyrim_object_mcp.engine import Engine, EngineError  # noqa: E402
+from skyrim_modding_mcp.engine import Engine, EngineError  # noqa: E402
 
 
 def show(label: str, value: object, limit: int = 1200) -> None:

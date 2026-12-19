@@ -8,8 +8,8 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-APP_NAME = "skyrim-object-mcp"
-HOME_DIR_NAME = ".skyrim-object-mcp"
+APP_NAME = "skyrim-modding-mcp"
+HOME_DIR_NAME = ".skyrim-modding-mcp"
 CONFIG_VERSION = 1
 
 CANONICAL_MASTERS = (
@@ -25,7 +25,7 @@ ARCHIVE_SUFFIXES = {".bsa", ".ba2"}
 
 
 def home_dir() -> Path:
-    override = os.environ.get("SKYRIM_OBJECT_MCP_HOME")
+    override = os.environ.get("SKYRIM_MODDING_MCP_HOME")
     return Path(override).expanduser() if override else Path.home() / HOME_DIR_NAME
 
 

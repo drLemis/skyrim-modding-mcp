@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import struct
 import threading
 import time
 from collections import OrderedDict
@@ -40,6 +42,7 @@ from .loadorder import OrderEntry, build_load_order
 from .nif import NifError, parse_nif
 from .nif import find_blocks as find_nif_blocks
 from .nif import summarize as summarize_nif
+from .references import scan_plugin_references
 
 MAX_PLUGIN_HANDLES = 4
 MAX_MEM_FIELDS = 64
@@ -161,6 +164,42 @@ def _script_path_key(value: str) -> str:
             text = text[: -len(suffix)]
             break
     return text + ".psc"
+
+
+def _collect_formid_paths(named_fields: Any, raw_target: int, limit: int = 12) -> list[str]:
+    """Find named field paths whose decoded value is the target raw FormID."""
+    hits: list[str] = []
+
+    def walk(value: Any, path: str) -> None:
+        if len(hits) >= limit:
+            return
+        if isinstance(value, bk.TypedFormId):
+            if int(value.raw) == raw_target:
+                clean = path[:220]
+                if clean not in hits:
+                    hits.append(clean)
+        elif isinstance(value, bk.NamedField):
+            name = str(value.name)
+            walk(value.value, f"{path} / {name}" if path else name)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item, path)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                walk(item, f"{path} / {key}" if path else str(key))
+        elif hasattr(value, "model_dump") and not isinstance(
+            value, (str, int, float, bool, bytes, bytearray, type(None))
+        ):
+            try:
+                walk(value.model_dump(), path)
+            except Exception:
+                pass
+
+    for field in named_fields:
+        walk(field, "")
+        if len(hits) >= limit:
+            break
+    return hits
 
 
 def _collect_nested_matches(
@@ -1900,3 +1939,300 @@ class Engine:
                 "filesTotal": len(rows),
                 "matches": matches,
             }
+
+    # ----------------------------------------------------- reverse references
+
+    def _describe_reference(self, prow: dict, raw_fid: int, raw_target: int) -> dict:
+        pname = str(prow["name"])
+        masters = [str(master).lower() for master in json.loads(prow["masters"] or "[]")]
+        high = (raw_fid >> 24) & 0xFF
+        origin = masters[high] if high < len(masters) else pname
+        object_id = raw_fid & 0xFFFFFF
+        fields: list[str] = []
+        subrecords: list[str] = []
+        record = None
+        plugin = None
+        try:
+            plugin = self._get_plugin(pname)
+            record = plugin.find_record(raw_fid)
+        except Exception:
+            record = None
+        if record is None:
+            return {
+                "origin": origin,
+                "object": object_id,
+                "fields": fields,
+                "subrecords": subrecords,
+            }
+        try:
+            pattern = struct.pack("<I", raw_target)
+            for index in range(record.subrecord_count()):
+                try:
+                    sub = record.subrecord_at(index)
+                    raw_bytes = sub.raw_bytes
+                except Exception:
+                    continue
+                if pattern in raw_bytes:
+                    sig = sub.signature
+                    text = (
+                        bytes(sig).decode("ascii", "replace")
+                        if isinstance(sig, (bytes, bytearray))
+                        else str(sig)
+                    )
+                    if text not in subrecords:
+                        subrecords.append(text)
+                    if len(subrecords) >= 12:
+                        break
+        except Exception:
+            pass
+        try:
+            named = None
+            try:
+                named = self._view_fields(self._semantic(), record)
+            except Exception:
+                try:
+                    if self._schema_pkg is None:
+                        self._semantic()
+                    scoped = bk.SemanticContext.for_plugin(self._schema_pkg, plugin)
+                    try:
+                        named = self._view_fields(scoped, record)
+                    finally:
+                        scoped.close()
+                except Exception:
+                    named = None
+            if named is not None:
+                fields = _collect_formid_paths(named, raw_target)
+        except Exception:
+            fields = []
+        return {
+            "origin": origin,
+            "object": object_id,
+            "fields": fields,
+            "subrecords": subrecords,
+        }
+
+    def find_references(
+        self,
+        query: Any,
+        plugin: str | None = None,
+        signature: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            ident = self._resolve_identity(query, plugin)
+            record = ident["record"]
+            rows_map = self._plugin_rows()
+            summary = self._summary_from_record(
+                ident["match"], ident["origin"], ident["object_id"], record, rows_map
+            )
+            target_origin = str(record["origin"])
+            target_object = int(record["object_id"])
+
+            sig_text = ""
+            sig_filter: bytes | None = None
+            if signature is not None and str(signature).strip():
+                sig_text = str(signature).strip().upper()
+                if len(sig_text) != 4:
+                    raise EngineError(
+                        "signature must be four characters, for example QUST, REFR, or WEAP."
+                    )
+                try:
+                    sig_filter = sig_text.encode("ascii")
+                except UnicodeEncodeError as exc:
+                    raise EngineError("signature must use ASCII letters or digits.") from exc
+
+            conn = self._db().conn
+            plugin_rows = [
+                dict(row) for row in conn.execute("SELECT * FROM plugins ORDER BY load_index")
+            ]
+            if not plugin_rows:
+                raise EngineError(
+                    "The plugin index is empty. Call skyrim_status to check indexing."
+                )
+            stamp_source = json.dumps(
+                [
+                    (
+                        row["name"],
+                        int(row["size"]),
+                        int(row["mtime_ns"]),
+                        int(row["load_index"]),
+                        row["masters"],
+                    )
+                    for row in plugin_rows
+                ],
+                separators=(",", ":"),
+            )
+            stamp = hashlib.sha1(stamp_source.encode("utf-8")).hexdigest()[:16]
+            prefix = f"refs:{target_origin}:{target_object:06X}:{sig_text or '*'}:"
+            cache_key = prefix + stamp
+            payload = None
+            cached_row = conn.execute(
+                "SELECT payload FROM ref_cache WHERE cache_key = ?", (cache_key,)
+            ).fetchone()
+            if cached_row is not None:
+                try:
+                    payload = json.loads(cached_row["payload"])
+                except ValueError:
+                    payload = None
+
+            if payload is None:
+                results_map: dict[tuple[str, int], dict] = {}
+                total_records_scanned = 0
+                scanned_plugins = 0
+                warnings: list[str] = []
+                for prow in plugin_rows:
+                    pname = str(prow["name"])
+                    masters = [
+                        str(master).lower() for master in json.loads(prow["masters"] or "[]")
+                    ]
+                    if pname == target_origin:
+                        high = len(masters)
+                    elif target_origin in masters:
+                        high = masters.index(target_origin)
+                    else:
+                        continue
+                    raw_target = ((high & 0xFF) << 24) | (target_object & 0xFFFFFF)
+                    pattern = struct.pack("<I", raw_target)
+                    hits, scanned, error = scan_plugin_references(
+                        Path(str(prow["path"])), pattern, sig_filter
+                    )
+                    total_records_scanned += scanned
+                    scanned_plugins += 1
+                    if error:
+                        warnings.append(f"{prow['display_name']}: {error}")
+                    seen_fids: set[int] = set()
+                    for hit in hits:
+                        raw_fid = int(hit["rawFormId"])
+                        if raw_fid in seen_fids:
+                            continue
+                        seen_fids.add(raw_fid)
+                        info = self._describe_reference(prow, raw_fid, raw_target)
+                        identity = (info["origin"], int(info["object"]))
+                        entry = results_map.get(identity)
+                        if entry is None:
+                            entry = {
+                                "origin": info["origin"],
+                                "object": int(info["object"]),
+                                "hits": {},
+                                "maxLoad": -1,
+                            }
+                            results_map[identity] = entry
+                        hit_entry = entry["hits"].get(pname)
+                        if hit_entry is None:
+                            hit_entry = {"plugin": str(prow["display_name"])}
+                            entry["hits"][pname] = hit_entry
+                        fields_list = hit_entry.setdefault("fields", [])
+                        for path in info["fields"]:
+                            if path not in fields_list and len(fields_list) < 12:
+                                fields_list.append(path)
+                        sub_list = hit_entry.setdefault("subrecords", [])
+                        for sr in info["subrecords"]:
+                            if sr not in sub_list and len(sub_list) < 12:
+                                sub_list.append(sr)
+                        entry["maxLoad"] = max(entry["maxLoad"], int(prow["load_index"]))
+
+                built: list[tuple[tuple, dict]] = []
+                for entry in results_map.values():
+                    origin_key = str(entry["origin"])
+                    object_id = int(entry["object"])
+                    winner = self._winner(origin_key, object_id)
+                    hits_sorted = sorted(
+                        entry["hits"].values(),
+                        key=lambda item: str(item["plugin"]).lower(),
+                    )
+                    clean_hits: list[dict] = []
+                    for hit in hits_sorted:
+                        item_hit: dict[str, Any] = {"plugin": hit["plugin"]}
+                        if hit.get("fields"):
+                            item_hit["fields"] = hit["fields"]
+                        if hit.get("subrecords"):
+                            item_hit["subrecords"] = hit["subrecords"]
+                        clean_hits.append(item_hit)
+                    signature_name = (
+                        str(winner["signature"])
+                        if winner is not None
+                        else str(rows_map.get(origin_key, {}).get("signature", ""))
+                    )
+                    item: dict[str, Any] = {
+                        "refId": self._format_refid(origin_key, object_id, rows_map),
+                        "objectId": hex24(object_id),
+                        "signature": signature_name,
+                        "editorId": winner["editor_id"] if winner is not None else None,
+                    }
+                    definition_name = str(
+                        rows_map.get(origin_key, {}).get("display_name") or origin_key
+                    )
+                    winning_name = (
+                        str(winner["plugin_display"]) if winner is not None else definition_name
+                    )
+                    item["winningPlugin"] = winning_name
+                    if definition_name != winning_name:
+                        item["definitionPlugin"] = definition_name
+                    item["hits"] = clean_hits
+                    sort_key = (
+                        -int(entry["maxLoad"]),
+                        signature_name,
+                        str(item["editorId"] or "").lower(),
+                        object_id,
+                    )
+                    built.append((sort_key, item))
+                built.sort(key=lambda pair: pair[0])
+                all_items = [item for _, item in built]
+                payload = {
+                    "totalMatched": len(all_items),
+                    "results": all_items[:3000],
+                    "storedTruncated": len(all_items) > 3000,
+                    "scannedPlugins": scanned_plugins,
+                    "scannedRecords": total_records_scanned,
+                    "warnings": warnings[:20],
+                }
+                try:
+                    conn.execute("DELETE FROM ref_cache WHERE cache_key LIKE ?", (prefix + "%",))
+                    conn.execute(
+                        "INSERT OR REPLACE INTO ref_cache(cache_key, payload, created_at) "
+                        "VALUES(?, ?, ?)",
+                        (
+                            cache_key,
+                            json.dumps(payload, ensure_ascii=False),
+                            time.time(),
+                        ),
+                    )
+                except Exception:
+                    pass
+
+            cap = max(1, min(int(limit), 100))
+            all_results = payload.get("results", [])
+            selected = all_results[:cap]
+            truncated = bool(payload.get("storedTruncated")) or int(
+                payload.get("totalMatched", 0)
+            ) > len(selected)
+            target_out = {
+                key: summary[key]
+                for key in (
+                    "refId",
+                    "signature",
+                    "editorId",
+                    "definitionPlugin",
+                    "winningPlugin",
+                    "loadIndex",
+                )
+                if key in summary
+            }
+            out: dict[str, Any] = {
+                "ok": True,
+                "target": target_out,
+                "referencedBy": {
+                    "totalMatched": int(payload.get("totalMatched", 0)),
+                    "returned": len(selected),
+                    "truncated": truncated,
+                    "results": selected,
+                },
+                "scanned": {
+                    "plugins": int(payload.get("scannedPlugins", 0)),
+                    "records": int(payload.get("scannedRecords", 0)),
+                },
+            }
+            if payload.get("warnings"):
+                out["warnings"] = payload["warnings"]
+            return out

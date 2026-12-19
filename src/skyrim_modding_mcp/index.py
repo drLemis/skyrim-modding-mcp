@@ -156,9 +156,15 @@ CREATE TABLE IF NOT EXISTS psc_sources(
     mtime_ns INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_psc_sources_name ON psc_sources(file_name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS ref_cache(
+    cache_key TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 """
 
 DROP_TABLES = (
+    "ref_cache",
     "psc_sources",
     "pex_variables",
     "pex_properties",
@@ -562,6 +568,7 @@ def reconcile_index(
             conn.execute("DELETE FROM pex_scripts")
             conn.execute("DELETE FROM pex_sources")
             conn.execute("DELETE FROM psc_sources")
+            conn.execute("DELETE FROM ref_cache")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
