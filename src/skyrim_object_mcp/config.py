@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 APP_NAME = "skyrim-object-mcp"
+HOME_DIR_NAME = ".skyrim-object-mcp"
 CONFIG_VERSION = 1
 
 CANONICAL_MASTERS = (
@@ -25,7 +26,7 @@ ARCHIVE_SUFFIXES = {".bsa", ".ba2"}
 
 def home_dir() -> Path:
     override = os.environ.get("SKYRIM_OBJECT_MCP_HOME")
-    return Path(override).expanduser() if override else Path.home() / APP_NAME
+    return Path(override).expanduser() if override else Path.home() / HOME_DIR_NAME
 
 
 def state_dir() -> Path:
@@ -182,6 +183,20 @@ def _steam_library_roots() -> list[Path]:
     return libraries
 
 
+def _looks_like_skyrim_install(candidate: Path) -> bool:
+    """A real install has Data and the Skyrim.esm master file."""
+    data = candidate / "Data"
+    if not data.is_dir():
+        return False
+    try:
+        return any(
+            child.is_file() and child.name.lower() == "skyrim.esm"
+            for child in data.iterdir()
+        )
+    except OSError:
+        return False
+
+
 def auto_discover_install() -> tuple[Path, Path] | None:
     """Find a Skyrim Special Edition install from environment or Steam files."""
     env_data = os.environ.get("SKYRIM_DATA_DIR")
@@ -200,9 +215,9 @@ def auto_discover_install() -> tuple[Path, Path] | None:
     for library in _steam_library_roots():
         candidate = library / "steamapps" / "common" / "Skyrim Special Edition"
         try:
-            if candidate.is_dir():
+            if candidate.is_dir() and _looks_like_skyrim_install(candidate):
                 return resolve_install(candidate)
-        except ValueError:
+        except (OSError, ValueError):
             continue
     return None
 
