@@ -35,9 +35,13 @@ from .ids import (
 )
 from .index import PLACED_SIGS, Progress, Store, reconcile_index
 from .loadorder import OrderEntry, build_load_order
+from .nif import NifError, parse_nif
+from .nif import find_blocks as find_nif_blocks
+from .nif import summarize as summarize_nif
 
 MAX_PLUGIN_HANDLES = 4
 MAX_MEM_FIELDS = 64
+MAX_MEM_NIFS = 16
 MAX_FIELD_CHARS_DEFAULT = 16000
 
 
@@ -184,6 +188,7 @@ class Engine:
         self._order_info: dict = {}
         self._plugin_handles: OrderedDict[str, bk.Plugin] = OrderedDict()
         self._field_mem: OrderedDict[str, list] = OrderedDict()
+        self._nif_mem: OrderedDict[str, tuple[dict, dict]] = OrderedDict()
         self._catalog: Any = None
         self._schema_pkg: Any = None
         self._sem_ctx: Any = None
@@ -394,6 +399,7 @@ class Engine:
             self.cfg = cfg
             self._close_handles()
             self._field_mem.clear()
+            self._nif_mem.clear()
             self._order = []
             self._order_info = {}
             self._stamp = None
@@ -1188,3 +1194,170 @@ class Engine:
                 "size": len(data),
                 "cached": cached,
             }
+
+    # ------------------------------------------------------------------- nif
+
+    def _load_nif(self, path: str, archive: str | None = None) -> tuple[dict, dict]:
+        norm = normalize_asset_path(path)
+        try:
+            parts = safe_relative_parts(norm)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
+        if not norm.endswith(".nif"):
+            raise EngineError(f"Path is not a .nif asset: {norm}")
+        data_dir = Path(self.cfg.data_dir or "")
+        conn = self._db().conn
+        rows = conn.execute(
+            "SELECT e.archive, e.raw_path, e.size, a.display_name AS archive_display, "
+            "a.path AS archive_path, a.mtime_ns AS archive_mtime_ns "
+            "FROM entries e JOIN archives a ON a.name = e.archive "
+            "WHERE e.path = ? ORDER BY a.display_name",
+            (norm,),
+        ).fetchall()
+        loose_path = data_dir.joinpath(*parts)
+        chosen_loose = False
+        chosen_row: dict | None = None
+        if archive:
+            wanted = archive_key(archive)
+            for row in rows:
+                if (
+                    archive_key(str(row["archive_display"])) == wanted
+                    or archive_key(str(row["archive"])) == wanted
+                ):
+                    chosen_row = dict(row)
+                    break
+            if chosen_row is None:
+                available = [str(row["archive_display"]) for row in rows]
+                raise EngineError(
+                    f"Archive '{archive}' does not contain {norm}. "
+                    f"Available matches: {available or 'none'}."
+                )
+        elif loose_path.is_file():
+            chosen_loose = True
+        elif rows:
+            chosen_row = dict(rows[0])
+        else:
+            raise EngineError(
+                f"NIF asset not found as a loose file or in indexed archives: {norm}. "
+                "Use skyrim_asset_resolve to check the path."
+            )
+
+        if chosen_loose:
+            try:
+                st = loose_path.stat()
+            except OSError as exc:
+                raise EngineError(f"Cannot read loose file {loose_path}: {exc}") from exc
+            cache_key = f"nif:loose:{norm}:{int(st.st_size)}:{int(st.st_mtime_ns)}"
+            source: dict[str, Any] = {"kind": "loose", "path": str(loose_path)}
+        else:
+            assert chosen_row is not None
+            display = str(chosen_row["archive_display"])
+            cache_key = (
+                f"nif:archive:{norm}:{archive_key(display)}:"
+                f"{int(chosen_row['archive_mtime_ns'])}:{int(chosen_row['size'])}:"
+                f"{chosen_row['raw_path']}"
+            )
+            source = {"kind": "archive", "archive": display}
+
+        cached = self._nif_mem.get(cache_key)
+        if cached is not None:
+            self._nif_mem.move_to_end(cache_key)
+            parsed, cached_source = cached
+            return parsed, dict(cached_source)
+        row = conn.execute(
+            "SELECT payload FROM nif_cache WHERE key = ?", (cache_key,)
+        ).fetchone()
+        if row is not None:
+            try:
+                parsed = json.loads(row["payload"])
+                self._remember_nif(cache_key, parsed, source)
+                return parsed, source
+            except ValueError:
+                pass
+
+        if chosen_loose:
+            try:
+                data = loose_path.read_bytes()
+            except OSError as exc:
+                raise EngineError(f"Cannot read loose file {loose_path}: {exc}") from exc
+        else:
+            assert chosen_row is not None
+            archive_path = Path(str(chosen_row["archive_path"]))
+            if not archive_path.is_file():
+                raise EngineError(f"Archive file is missing: {archive_path}")
+            handle = bk.Archive.open(archive_path)
+            try:
+                data = handle.extract(str(chosen_row["raw_path"]))
+                if data is None:
+                    data = handle.extract(norm)
+            finally:
+                handle.close()
+            if data is None:
+                raise EngineError(
+                    f"Archive {source.get('archive')} does not yield data for {norm}."
+                )
+
+        try:
+            parsed = parse_nif(bytes(data))
+        except NifError as exc:
+            raise EngineError(f"Cannot decode {norm}: {exc}") from exc
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO nif_cache(key, payload, created_at) VALUES(?, ?, ?)",
+                (cache_key, json.dumps(parsed, ensure_ascii=False), time.time()),
+            )
+        except Exception:
+            pass
+        self._remember_nif(cache_key, parsed, source)
+        return parsed, source
+
+    def _remember_nif(self, key: str, parsed: dict, source: dict) -> None:
+        self._nif_mem[key] = (parsed, dict(source))
+        self._nif_mem.move_to_end(key)
+        while len(self._nif_mem) > MAX_MEM_NIFS:
+            self._nif_mem.popitem(last=False)
+
+    def nif_summary(self, path: str, archive: str | None = None) -> dict:
+        with self.lock:
+            self._require_configured()
+            parsed, source = self._load_nif(path, archive)
+            summary = summarize_nif(parsed)
+            return {
+                "ok": True,
+                "path": normalize_asset_path(path),
+                "source": source,
+                "format": summary["format"],
+                "blockCounts": summary["blockCounts"],
+                "decodedBlockCount": summary["decodedBlockCount"],
+                "incompleteBlocks": summary["incompleteBlocks"],
+                "controllers": summary["controllers"],
+                "shaders": summary["shaders"],
+            }
+
+    def nif_query(
+        self,
+        path: str,
+        block_type: str | None = None,
+        limit: int = 20,
+        max_chars: int = MAX_FIELD_CHARS_DEFAULT,
+        archive: str | None = None,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            parsed, source = self._load_nif(path, archive)
+            result = find_nif_blocks(
+                parsed, block_type=block_type, limit=limit, max_chars=max_chars
+            )
+            fmt = parsed.get("format", {})
+            out: dict[str, Any] = {
+                "ok": True,
+                "path": normalize_asset_path(path),
+                "source": source,
+                "format": {
+                    "version": fmt.get("version"),
+                    "blocks": fmt.get("blockCount"),
+                    "roots": fmt.get("roots"),
+                },
+            }
+            out.update(result)
+            return out

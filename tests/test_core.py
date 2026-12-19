@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 import bethkit as bk
@@ -24,6 +25,61 @@ from skyrim_object_mcp.ids import (
     safe_relative_parts,
 )
 from skyrim_object_mcp.loadorder import build_load_order
+from skyrim_object_mcp.nif import NifError, parse_nif
+from skyrim_object_mcp.nif import find_blocks as find_nif_blocks
+from skyrim_object_mcp.nif import summarize as summarize_nif
+
+
+def _sized(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return struct.pack("<I", len(raw)) + raw
+
+
+def _make_sse_nif(
+    type_names: list[str],
+    payloads: list[bytes],
+    type_indices: list[int],
+    strings: list[str],
+    roots: tuple[int, ...] = (0,),
+) -> bytes:
+    """Build a minimal Skyrim SE (20.2.0.7, user 12, stream 100) NIF container."""
+    out = b"Gamebryo File Format, Version 20.2.0.7\n"
+    out += struct.pack("<IBI", 0x14020007, 1, 12)
+    out += struct.pack("<I", len(payloads))
+    out += struct.pack("<I", 100)
+    out += b"\x01\x00" * 3  # author, process script, export script
+    out += struct.pack("<H", len(type_names))
+    for name in type_names:
+        out += _sized(name)
+    for index in type_indices:
+        out += struct.pack("<H", index)
+    for payload in payloads:
+        out += struct.pack("<I", len(payload))
+    out += struct.pack("<II", len(strings), 8)
+    for text in strings:
+        out += _sized(text)
+    out += struct.pack("<I", 0)
+    out += b"".join(payloads)
+    out += struct.pack("<I", len(roots))
+    for root in roots:
+        out += struct.pack("<i", root)
+    return out
+
+
+def _key_nif(controller_type: str, controller_payload: bytes) -> bytes:
+    node = struct.pack("<iIi", -1, 0, -1)
+    interpolator = struct.pack("<fi", 0.5, 2)
+    key_group = (
+        struct.pack("<II", 2, 1)
+        + struct.pack("<ff", 0.0, 0.0)
+        + struct.pack("<ff", 2.0, -1.0)
+    )
+    return _make_sse_nif(
+        ["NiNode", "NiFloatInterpolator", "NiFloatData", controller_type],
+        [node, interpolator, key_group, controller_payload],
+        [0, 1, 2, 3],
+        ["SomeName"],
+    )
 
 
 def _touch(folder: Path, name: str) -> Path:
@@ -194,6 +250,76 @@ def test_collect_nested_matches_finds_visual_data_fields() -> None:
             "value": 1993.0,
         }
     ]
+
+
+def test_parse_nif_lighting_float_controller_chain() -> None:
+    payload = struct.pack("<iHffffiiI", -1, 0, 1.0, 0.0, 0.0, 0.0, 0, 1, 20)
+    parsed = parse_nif(_key_nif("BSLightingShaderPropertyFloatController", payload))
+
+    fmt = parsed["format"]
+    assert fmt["version"] == "20.2.0.7"
+    assert fmt["userVersion"] == 12
+    assert fmt["stream"] == 100
+    assert fmt["blockCount"] == 4
+    assert fmt["roots"] == [0]
+    assert fmt["footerOk"] is True
+    assert parsed["blockTypes"] == ["NiNode", "NiFloatInterpolator", "NiFloatData", "BSLightingShaderPropertyFloatController"]
+    assert all(block["complete"] for block in parsed["parsed"])
+
+    result = find_nif_blocks(parsed, block_type="controllers")
+    assert result["matchedBlocks"] == 1
+    block = result["blocks"][0]
+    assert block["type"] == "BSLightingShaderPropertyFloatController"
+    assert block["controlledVariable"] == "U Offset"
+    assert block["target"] == {"index": 0, "type": "NiNode"}
+    assert block["animation"]["interpolatorType"] == "NiFloatInterpolator"
+    assert block["animation"]["interpolation"] == "LINEAR_KEY"
+    assert block["animation"]["keys"] == [
+        {"time": 0.0, "value": 0.0},
+        {"time": 2.0, "value": -1.0},
+    ]
+    assert "poseValue" not in block["animation"]
+
+    summary = summarize_nif(parsed)
+    assert summary["format"]["blockCount"] == 4
+    assert "headerLine" not in summary["format"]
+    assert summary["controllers"][0]["controlledVariable"] == "U Offset"
+    assert summary["controllers"][0]["animation"]["keyValues"] == [0.0, -1.0]
+    assert summary["incompleteBlocks"] == 0
+
+
+def test_parse_nif_texture_transform_controller() -> None:
+    payload = struct.pack("<iHffffiiBII", -1, 0, 1.0, 0.0, 0.0, 0.0, 0, 1, 1, 6, 0)
+    parsed = parse_nif(_key_nif("NiTextureTransformController", payload))
+
+    block = find_nif_blocks(parsed, block_type="NiTextureTransformController")["blocks"][0]
+    assert block["shaderMap"] is True
+    assert block["textureSlot"] == "NORMAL_MAP"
+    assert block["operation"] == "TT_TRANSLATE_U"
+    assert block["animation"]["keys"][1] == {"time": 2.0, "value": -1.0}
+
+
+def test_nif_query_reports_unparsed_and_missing_types() -> None:
+    node = struct.pack("<iIi", -1, 0, -1)
+    data = _make_sse_nif(["BSTriShape"], [node], [0], ["SomeName"])
+    parsed = parse_nif(data)
+
+    unparsed = find_nif_blocks(parsed, block_type="BSTriShape")
+    assert unparsed["matchedBlocks"] == 0
+    assert unparsed["typeInFile"] == 1
+    assert unparsed["indices"] == [0]
+    assert "not decoded" in unparsed["hint"]
+
+    missing = find_nif_blocks(parsed, block_type="NoSuchBlock")
+    assert missing["typeInFile"] == 0
+    assert "No block" in missing["hint"]
+
+
+def test_parse_nif_rejects_non_nif_data() -> None:
+    with pytest.raises(NifError):
+        parse_nif(b"this is not a nif file at all")
+    with pytest.raises(NifError):
+        parse_nif(b"Gamebryo File Format, Version 4.0.0.2\n" + b"\x00" * 40)
 
 
 def test_engine_status_when_unconfigured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

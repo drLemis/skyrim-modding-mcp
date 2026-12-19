@@ -87,6 +87,8 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 | `skyrim_find_assets` | Search BSA entries by path substring or glob. |
 | `skyrim_asset_resolve` | Report loose file and archive matches for an asset path. |
 | `skyrim_asset_extract` | Extract one archive entry to a file and return its path. |
+| `skyrim_nif_summary` | Summarize one `.nif` mesh: format, block counts, controllers with target and key hints, shader materials with UV scale and textures. |
+| `skyrim_nif_query` | Return decoded mesh blocks with references resolved and animation keys inlined. `block_type` accepts an exact type, `controllers`, `shaders`, or is omitted for all decoded blocks. |
 
 FormID input accepts `000EBEBF`, `0x0010CC8E`, `Skyrim.esm:0x0EBEBF`, or `FormID: 0xFE00083F`.
 Pass `plugin="Skyrim.esm"` with a local object id such as `0x0EBEBF`.
@@ -154,6 +156,51 @@ Work with archive assets:
 `skyrim_asset_extract` returns a file path such as `cache/extracted/Skyrim - Meshes0/meshes/...`.
 Read that file with a normal file tool. File bytes never cross the MCP boundary.
 
+## NIF meshes
+
+`skyrim_nif_summary` and `skyrim_nif_query` read a `.nif` asset directly from a loose file or an archive entry.
+Pass the model path from `skyrim_resolve` or `skyrim_fields`, for example `Effects\FXNecroTendrilRing.nif`.
+Loose files win unless `archive` names one archive.
+The plugin opens the archive, extracts the entry in memory, and parses it. It writes no copy to disk.
+Parsed results are cached in the `nif_cache` table, keyed by archive mtime and entry identity or loose file mtime.
+
+The pure-Python reader handles Skyrim SE meshes: format 20.2.0.7, user version 12, stream 100, plus stream 83.
+It always reads the header, block type table, block sizes, string table, and footer.
+It decodes these block types by exact block size and verifies that the parser consumed each block:
+
+| Group | Block types |
+|---|---|
+| UV and float controllers | `NiTextureTransformController`, `BSEffectShaderPropertyFloatController`, `BSLightingShaderPropertyFloatController`, `BSLightingShaderPropertyUShortController`, `NiFloatExtraDataController`, `NiUVController` |
+| Color controllers | `BSEffectShaderPropertyColorController`, `BSLightingShaderPropertyColorController` |
+| Key data | `NiFloatInterpolator`, `NiFloatData`, `NiFloatExtraData`, `NiUVData` |
+| Shaders and textures | `BSLightingShaderProperty`, `BSEffectShaderProperty`, `BSWaterShaderProperty`, `BSSkyShaderProperty`, `BSShaderTextureSet` |
+
+Unknown blocks such as geometry, skin, collision, and particle data are skipped by their recorded byte size.
+Vanilla UV scroll comes from shader float controllers, not `NiTextureTransformController`.
+In all 26,337 NIF files of the reference install, every decoded block consumed its full block size.
+
+### Waterfall example
+
+```json
+{"path": "meshes/architecture/markarth/water/markarthwaterfallcliff02.nif"}
+```
+
+`skyrim_nif_summary` lists six controllers.
+Two of them target the lighting shader:
+
+- `V Offset`: keys time `0.0` value `0.0` to time `5.666667` value `-1.0`.
+- `U Offset`: three keys around `-0.036` and `0.032`.
+
+`skyrim_nif_query` with `block_type="BSLightingShaderPropertyFloatController"` returns the same controllers with full key arrays and forward/backward tangents.
+The `V Offset` slope is `(-1.0 - 0.0) / (5.666667 - 0.0)`, about `-0.17647` UV units per second.
+Its target shader lists `textures\effects\FXwaterTile01.dds` and `FXwaterTile01_n.dds`.
+Water pool meshes use `BSWaterShaderProperty` with `uvScale` and `waterShaderFlags`.
+
+Summary fields are compact: controller target, controlled variable, interpolation type, key count, and the first eight key values.
+Query blocks inline the referenced `NiFloatInterpolator` and `NiFloatData` keys as `animation`.
+If an interpolator block is not decoded or has no data reference, the reply carries `interpolatorType` or `poseValue` instead.
+Requesting an exact type that exists in the file but is not decoded returns its block indexes and the decoded type list.
+
 ## Indexing, cache, and speed
 
 The index stores these SQLite tables:
@@ -161,6 +208,7 @@ The index stores these SQLite tables:
 - `records`: one row per record with containing plugin, origin plugin, object id, raw FormID, signature, EditorID, base FormID, and model path.
 - `archives` and `entries`: one row per archive and one row per entry with normalized path and uncompressed size.
 - `object_cache`: decoded field JSON keyed by plugin, raw FormID, and plugin mtime.
+- `nif_cache`: parsed NIF data keyed by asset path and archive mtime plus entry identity, or loose file mtime.
 
 Rebuild rules:
 - Each plugin or archive is checked by size and mtime in nanoseconds. Unchanged files are skipped.
@@ -168,13 +216,16 @@ Rebuild rules:
 - The first build for the reference install took about 110 seconds for 17 plugins, 1.25 million records, 30 archives, and 181 thousand entries. The database is about 223 MB after checkpoint.
 - A typical incremental change reindexes one small development plugin in well under a second.
 - Decoded record fields are cached in memory and in `object_cache`. A repeat `skyrim_fields` call returns in about 1 ms.
+- Parsed NIF data is cached in memory and in `nif_cache`. A cold waterfall mesh took about 40 ms to extract and parse. A warm summary or query took under 1 ms.
 - Open plugin handles use an LRU limit of four. Resolve and search calls read SQLite only.
 - The build runs in a background thread. `skyrim_configure` waits up to 20 seconds, then returns status. Tool replies include `indexing` while it runs.
 - The server checks Data folder and list file stamps on calls, throttled to every two seconds, and starts an incremental rebuild on a change.
 
 ## Scope and limits
 
-- This version decodes plugin records and archive indexes. It does not parse NIF meshes yet. Values stored inside a NIF, such as a texture transform controller, need a later NIF query layer. Use `skyrim_asset_extract` to get the mesh file.
+- NIF decoding covers material and animation-controller blocks listed above. Geometry vertices, transforms, skinning, collision, particles, transform animation keys, and color interpolator keys are not decoded. The reader skips them by block size.
+- NIF versions other than Skyrim 20.2.0.7 with stream 83 or 100 return a clear error.
+- FaceGen meshes can carry extra bytes after the block table. The reader keeps those bytes in `trailingBytes` and still decodes the shader blocks.
 - Archive index covers `.bsa` and `.ba2` files in the Data folder root.
 - Loose files are checked directly on `skyrim_asset_resolve` and `skyrim_asset_extract`. Loose files are not part of the search index.
 - Load order comes from text lists. It does not read MO2 profiles or Vortex state files directly.

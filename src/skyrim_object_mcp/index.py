@@ -71,9 +71,15 @@ CREATE TABLE IF NOT EXISTS object_cache(
     payload TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS nif_cache(
+    key TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
 """
 
 DROP_TABLES = (
+    "nif_cache",
     "object_cache",
     "entries",
     "archives",

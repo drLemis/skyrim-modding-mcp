@@ -59,6 +59,18 @@ def main() -> int:
             engine.asset_resolve("meshes/actors/character/character assets/skeleton.nif"),
         )
         show("asset_extract", engine.asset_extract("meshes/actors/character/character assets/skeleton.nif"))
+        waterfall = "meshes/architecture/markarth/water/markarthwaterfallcliff02.nif"
+        show("nif_summary", engine.nif_summary(waterfall), 2200)
+        show(
+            "nif_query controllers",
+            engine.nif_query(waterfall, block_type="BSLightingShaderPropertyFloatController", limit=2),
+            1800,
+        )
+        show(
+            "nif_summary water pool",
+            engine.nif_summary("meshes/architecture/whiterun/wrterrain/wrwaterpool01.nif"),
+            1200,
+        )
         try:
             engine.resolve("0xFF000001")
         except EngineError as exc:

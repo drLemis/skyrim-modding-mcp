@@ -27,6 +27,13 @@ Workflow:
 3. skyrim_fields returns schema-decoded fields for one record. Pass fields=[...] with field-name substrings, for example fields=["Linear Velocity"], to keep the response small.
 4. skyrim_find_records searches EditorIDs by substring, a signature such as WATR, or a plugin name.
 5. skyrim_find_assets, skyrim_asset_resolve, and skyrim_asset_extract work with loose files and BSA archive entries by path. They never return file bytes.
+6. skyrim_nif_summary and skyrim_nif_query decode NIF materials and animation controllers from a record model path. Use them for mesh-driven values such as UV scroll keys, shader UV scale, and texture lists.
+
+NIF notes:
+- Pass the model path from skyrim_resolve or skyrim_fields, for example "Effects\\FXNecroTendrilRing.nif". Loose files win over archive entries unless archive names one.
+- In vanilla meshes, UV scroll usually lives in BSEffectShaderPropertyFloatController or BSLightingShaderPropertyFloatController with controlledVariable "U Offset", "V Offset", "U Scale", or "V Scale". Each controller block carries animation keys with time and value.
+- block_type accepts an exact block type, "controllers", "shaders", or null for all decoded blocks.
+- Parsed NIF results are cached in SQLite. A repeat call does not extract or parse the mesh again.
 
 FormID notes:
 - A load-order FormID starts with a byte for the plugin slot, for example 0x000EBEBF is slot 0.
@@ -226,6 +233,49 @@ def skyrim_asset_extract(
     archive forces one archive when several contain the same path.
     """
     return _call(ctx, lambda engine: engine.asset_extract(path, out_dir=out_dir, archive=archive))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_nif_summary(
+    ctx: Context[AppContext],
+    path: str,
+    archive: str | None = None,
+) -> dict[str, Any]:
+    """Summarize one .nif mesh: format, block type counts, animation controllers, and shader materials.
+
+    path is a Data-relative asset path such as "Effects\\FXNecroTendrilRing.nif" from a record model field.
+    Loose files win over archive entries unless archive names one archive.
+    Controllers list target block, controlled variable or operation, and key hints.
+    Shaders list UV scale, UV offset, and textures.
+    """
+    return _call(ctx, lambda engine: engine.nif_summary(path, archive=archive))
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_nif_query(
+    ctx: Context[AppContext],
+    path: str,
+    block_type: str | None = None,
+    limit: int = 20,
+    max_chars: int = 16000,
+    archive: str | None = None,
+) -> dict[str, Any]:
+    """Return decoded blocks from one .nif mesh with references resolved and animation keys inlined.
+
+    block_type is an exact block type such as "BSLightingShaderProperty", "BSEffectShaderProperty", "BSEffectShaderPropertyFloatController", or "BSWaterShaderProperty". Use "controllers" for all animation controllers, "shaders" for all shader property blocks, or omit it for every decoded block.
+    Each controller block embeds animation.keys with time and value pairs. Rate per second is the value change divided by the time change.
+    Use "controllers" first when you need UV scroll speed or another animated shader value.
+    """
+    return _call(
+        ctx,
+        lambda engine: engine.nif_query(
+            path,
+            block_type=block_type,
+            limit=limit,
+            max_chars=max_chars,
+            archive=archive,
+        ),
+    )
 
 
 def main() -> None:
