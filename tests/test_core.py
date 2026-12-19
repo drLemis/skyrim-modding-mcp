@@ -25,6 +25,7 @@ from skyrim_object_mcp.ids import (
     safe_relative_parts,
 )
 from skyrim_object_mcp.loadorder import build_load_order
+from skyrim_object_mcp.pex import PexError, parse_pex
 from skyrim_object_mcp.nif import NifError, parse_nif
 from skyrim_object_mcp.nif import find_blocks as find_nif_blocks
 from skyrim_object_mcp.nif import summarize as summarize_nif
@@ -320,6 +321,142 @@ def test_parse_nif_rejects_non_nif_data() -> None:
         parse_nif(b"this is not a nif file at all")
     with pytest.raises(NifError):
         parse_nif(b"Gamebryo File Format, Version 4.0.0.2\n" + b"\x00" * 40)
+
+
+def _pex_str(text: str) -> bytes:
+    raw = text.encode("utf-8") + b"\x00"
+    return struct.pack(">H", len(raw)) + raw
+
+
+def _pex_value(kind: int, value: object = None) -> bytes:
+    out = bytes([kind])
+    if kind in (1, 2):
+        out += struct.pack(">H", int(value))
+    elif kind == 3:
+        out += struct.pack(">i", int(value))
+    elif kind == 4:
+        out += struct.pack(">f", float(value))
+    elif kind == 5:
+        out += bytes([1 if value else 0])
+    return out
+
+
+def _make_sse_pex() -> bytes:
+    strings = [
+        "MyScript",        # 0
+        "Quest",           # 1
+        "My doc",          # 2
+        "",                # 3
+        "counter",         # 4
+        "Int",             # 5
+        "SomeProp",        # 6
+        "Float",           # 7
+        "::SomeProp_var",  # 8
+        "OnInit",          # 9
+        "None",            # 10
+        "Function doc",    # 11
+        "Game",            # 12
+        "GetPlayer",       # 13
+        "form",            # 14
+        "SetValue",        # 15
+        "val",             # 16
+    ]
+    idx = {name: number for number, name in enumerate(strings)}
+
+    def w_idx(name: str) -> bytes:
+        return struct.pack(">H", idx[name])
+
+    def ident(name: str) -> bytes:
+        return _pex_value(1, idx[name])
+
+    def function_body() -> bytes:
+        # callstatic Game.GetPlayer(null) with zero extra args; the variadic
+        # count is a typed integer 0.
+        calls = (
+            b"\x19"
+            + ident("Game")
+            + ident("GetPlayer")
+            + _pex_value(0)
+            + _pex_value(3, 0)
+            # callmethod SetValue(form, form, val) with one extra arg
+            + b"\x17"
+            + ident("SetValue")
+            + ident("form")
+            + ident("form")
+            + _pex_value(3, 1)
+            + ident("val")
+            # return null
+            + b"\x1A"
+            + _pex_value(0)
+        )
+        out = w_idx("None") + w_idx("Function doc") + struct.pack(">IB", 0, 0)
+        out += struct.pack(">H", 0)  # params
+        out += struct.pack(">H", 0)  # locals
+        out += struct.pack(">H", 3) + calls
+        return out
+
+    payload = w_idx("Quest") + w_idx("My doc") + struct.pack(">I", 0) + w_idx("")
+    payload += struct.pack(">H", 1)  # variables
+    payload += w_idx("counter") + w_idx("Int") + struct.pack(">I", 0) + _pex_value(3, 5)
+    payload += struct.pack(">H", 1)  # properties
+    payload += w_idx("SomeProp") + w_idx("Float") + w_idx("") + struct.pack(">IB", 0, 4) + w_idx("::SomeProp_var")
+    payload += struct.pack(">H", 1)  # states
+    payload += w_idx("") + struct.pack(">H", 1) + w_idx("OnInit") + function_body()
+
+    out = struct.pack(">IBBHQ", 0xFA57C0DE, 3, 2, 1, 1786808882)
+    out += _pex_str("MyScript.psc") + _pex_str("tester") + _pex_str("machine")
+    out += struct.pack(">H", len(strings)) + b"".join(_pex_str(text) for text in strings)
+    out += bytes([0])  # no debug info
+    out += struct.pack(">H", 0)  # user flag count
+    out += struct.pack(">H", 1)  # object count
+    out += w_idx("MyScript") + struct.pack(">I", len(payload) + 4) + payload
+    return out
+
+
+def test_parse_pex_reads_metadata_and_calls() -> None:
+    parsed = parse_pex(_make_sse_pex())
+    fmt = parsed["format"]
+    assert fmt["major"] == 3 and fmt["minor"] == 2 and fmt["gameId"] == 1
+    assert fmt["sourceFile"] == "MyScript.psc"
+    assert fmt["compiledAt"] == 1786808882
+    assert fmt["hasDebug"] is False
+    assert len(parsed["objects"]) == 1
+    obj = parsed["objects"][0]
+    assert obj["name"] == "MyScript"
+    assert obj["parent"] == "Quest"
+    assert obj["doc"] == "My doc"
+    assert obj["variables"] == [{"name": "counter", "type": "Int", "default": 5}]
+    assert obj["properties"] == [
+        {"name": "SomeProp", "type": "Float", "flags": 4, "autoVar": "::SomeProp_var"}
+    ]
+    assert len(obj["functions"]) == 1
+    fn = obj["functions"][0]
+    assert fn["name"] == "OnInit" and fn["state"] == ""
+    assert fn["returnType"] == "None"
+    assert fn["doc"] == "Function doc"
+    assert fn["flags"] == 0
+    assert fn["instructionCount"] == 3
+    assert fn["calls"] == ["Game.GetPlayer", "SetValue"]
+
+
+def test_parse_pex_accepts_little_endian_object_size_variant() -> None:
+    data = bytearray(_make_sse_pex())
+    marker = b"\x00\x01\x00\x02"  # parent "Quest", doc "My doc"
+    pos = data.rfind(marker)
+    assert pos > 0
+    size_off = pos - 4  # name index is the 2 bytes before the size field
+    payload_len = len(data) - pos
+    data[size_off : size_off + 4] = struct.pack("<I", payload_len)
+    parsed = parse_pex(bytes(data))
+    assert parsed["format"].get("nonstandardObjectSize") is True
+    assert parsed["objects"][0]["parent"] == "Quest"
+
+
+def test_parse_pex_rejects_invalid_data() -> None:
+    with pytest.raises(PexError):
+        parse_pex(b"not a pex file")
+    with pytest.raises(PexError):
+        parse_pex(struct.pack(">IBBHQ", 0xFA57C0DE, 9, 0, 1, 0) + b"\x00" * 32)
 
 
 def test_engine_status_when_unconfigured(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

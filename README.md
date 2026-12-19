@@ -89,6 +89,10 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 | `skyrim_asset_extract` | Extract one archive entry to a file and return its path. |
 | `skyrim_nif_summary` | Summarize one `.nif` mesh: format, block counts, controllers with target and key hints, shader materials with UV scale and textures. |
 | `skyrim_nif_query` | Return decoded mesh blocks with references resolved and animation keys inlined. `block_type` accepts an exact type, `controllers`, `shaders`, or is omitted for all decoded blocks. |
+| `skyrim_script_info` | Compiled Papyrus metadata for one script: parent, properties, variables, functions with params and flags, call targets, source line ranges. Optional `function` substring filter. |
+| `skyrim_find_scripts` | Search compiled scripts by name substring, `extends` class (includes transitive subclasses), defined function, property name, or call target substring. |
+| `skyrim_script_source` | Return bounded numbered lines from one loose `.psc` source file. |
+| `skyrim_search_scripts` | Search loose `.psc` source text for a literal string or regular expression and return path, line, and matching line. |
 
 FormID input accepts `000EBEBF`, `0x0010CC8E`, `Skyrim.esm:0x0EBEBF`, or `FormID: 0xFE00083F`.
 Pass `plugin="Skyrim.esm"` with a local object id such as `0x0EBEBF`.
@@ -201,6 +205,86 @@ Query blocks inline the referenced `NiFloatInterpolator` and `NiFloatData` keys 
 If an interpolator block is not decoded or has no data reference, the reply carries `interpolatorType` or `poseValue` instead.
 Requesting an exact type that exists in the file but is not decoded returns its block indexes and the decoded type list.
 
+## Papyrus scripts
+
+`skyrim_script_info` and `skyrim_find_scripts` read compiled `.pex` metadata from the index.
+`skyrim_script_source` and `skyrim_search_scripts` read loose `.psc` source text that the server stores in SQLite.
+No script is extracted or parsed during a tool call.
+
+### Index coverage on the reference install
+
+- 16,272 compiled scripts parsed: 16,205 from 10 archives plus 67 loose files under `Data\Scripts`.
+- 70,713 functions, 65,009 properties, and 68,343 variables indexed.
+- 14,370 loose `.psc` source files indexed: 14,307 under `source\scripts` and 63 under `Scripts\Source`.
+- Zero PEX parse failures. Two loose scripts from MfgConsole use a little-endian object size written by a community compiler. The reader accepts that variant.
+- Full PEX plus PSC build took about 27 seconds in the background. The database grew by about 55 MB, to 278 MB.
+
+### PEX reader
+
+The reader is pure Python and handles Skyrim PEX 3.x big-endian files.
+It walks the header, string table, debug line info, user flag table, objects, variables, properties, states, functions, and bytecode instructions.
+It validates that every instruction and object consumes its exact byte count and that the file ends with no trailing bytes.
+The index stores one preferred row per script source plus summary rows for the tool replies.
+
+Source selection prefers a loose `.pex` file. Among archives, it prefers the archive whose file stem matches the highest-loaded plugin name, then sorts by archive name.
+All source names for a script appear in `sources` when more than one exists.
+
+### Metadata examples
+
+```json
+{"script": "source\\scripts\\quest.psc", "function": "GetState"}
+```
+
+`skyrim_script_info` returns the parent class, properties with `flags` such as `["read", "write", "auto"]`, variables with defaults, and functions.
+Each function carries `name`, `state` (when not default), `returnType`, `params` as `"name: Type"` strings, `native` and `global` flags when set, doc text, bytecode `calls`, and debug source `lines` when present.
+The loose `Quest.pex` override is selected ahead of the archive copy. It has 68 functions; the archive copy has 60.
+
+Find scripts with combined filters:
+
+```json
+{"extends": "Quest", "has_function": "OnPlayerLoadGame", "limit": 5}
+```
+
+Filters:
+- `query`: script name substring.
+- `extends`: direct and transitive subclasses. The reference install has 2,073 scripts that extend `Quest` through any chain.
+- `has_function`: exact function or event name on the script, such as `OnInit` or `OnActivate`. 22 scripts define `OnPlayerLoadGame`.
+- `has_property`: exact property name.
+- `calls`: substring of a call target inside compiled bytecode. 261 scripts call `RegisterForSingleUpdate`.
+
+Call targets come from `callmethod`, `callparent`, and `callstatic` instructions.
+A method call is stored by function name, a parent call as `parent.Name`, and a static call as `Class.Function`.
+Use `calls` and `extends` together to find scripts that call a function such as `SetObjectiveDisplayed` from a quest script.
+
+### Source examples
+
+```json
+{"script": "Quest", "start_line": 1, "end_line": 12}
+```
+
+`skyrim_script_source` returns numbered lines with `totalLines` and `truncated`, bounded by `max_lines`, `max_chars`, and a 400-line cap.
+Call it again with `start_line` set to `endLine + 1` to read more.
+
+```json
+{"pattern": "SetObjectiveDisplayed", "path_filter": "scripts", "limit": 3}
+```
+
+`skyrim_search_scripts` scans the indexed text in SQLite and returns each match with path, line number, and a trimmed line.
+Plain text search is case-insensitive by default. Set `regex=true` for a Python regular expression or `case_sensitive=true` for exact case.
+The example search took about 0.14 seconds.
+
+Use the source tools together with the metadata tools.
+`skyrim_script_info` tells you the signature and call list of a function.
+`skyrim_script_source` reads the matching function body once you know its debug line range.
+
+### Script limits
+
+- Only Skyrim PEX 3.x big-endian files are decoded. Fallout 4 little-endian PEX files return a clear error.
+- Only the first object of a PEX file goes into the metadata tables. Skyrim scripts normally have one object.
+- PEX call targets record names, not receiver types or parameter values.
+- Source text tools need loose `.psc` files under Data. Archives with compiled scripts alone still get full metadata tools.
+- If an archive, loose script, or source file changes, the next background reconcile updates only that source.
+
 ## Indexing, cache, and speed
 
 The index stores these SQLite tables:
@@ -209,6 +293,8 @@ The index stores these SQLite tables:
 - `archives` and `entries`: one row per archive and one row per entry with normalized path and uncompressed size.
 - `object_cache`: decoded field JSON keyed by plugin, raw FormID, and plugin mtime.
 - `nif_cache`: parsed NIF data keyed by asset path and archive mtime plus entry identity, or loose file mtime.
+- `pex_sources`, `pex_scripts`, `pex_functions`, `pex_properties`, `pex_variables`: compiled Papyrus script metadata from archives and loose files.
+- `psc_sources`: loose `.psc` source text with path, file name, size, and mtime for bounded reading and text search.
 
 Rebuild rules:
 - Each plugin or archive is checked by size and mtime in nanoseconds. Unchanged files are skipped.
@@ -217,6 +303,9 @@ Rebuild rules:
 - A typical incremental change reindexes one small development plugin in well under a second.
 - Decoded record fields are cached in memory and in `object_cache`. A repeat `skyrim_fields` call returns in about 1 ms.
 - Parsed NIF data is cached in memory and in `nif_cache`. A cold waterfall mesh took about 40 ms to extract and parse. A warm summary or query took under 1 ms.
+- Compiled PEX metadata is stored in normalized tables during background indexing. `skyrim_script_info` took about 8 ms, and index-backed `skyrim_find_scripts` filters took 0.17 to 0.6 seconds.
+- Loose `.psc` text is read once during background indexing with a 16-thread reader, then stored in `psc_sources`. Source reads and text searches take 1 to 150 ms after that.
+- Index phases appear in `skyrim_status.indexing`: `plugins`, `archives`, `pex`, `psc`, then `done`. Tool replies include an `indexing` object while a build runs.
 - Open plugin handles use an LRU limit of four. Resolve and search calls read SQLite only.
 - The build runs in a background thread. `skyrim_configure` waits up to 20 seconds, then returns status. Tool replies include `indexing` while it runs.
 - The server checks Data folder and list file stamps on calls, throttled to every two seconds, and starts an incremental rebuild on a change.
@@ -226,6 +315,8 @@ Rebuild rules:
 - NIF decoding covers material and animation-controller blocks listed above. Geometry vertices, transforms, skinning, collision, particles, transform animation keys, and color interpolator keys are not decoded. The reader skips them by block size.
 - NIF versions other than Skyrim 20.2.0.7 with stream 83 or 100 return a clear error.
 - FaceGen meshes can carry extra bytes after the block table. The reader keeps those bytes in `trailingBytes` and still decodes the shader blocks.
+- PEX metadata covers Skyrim 3.x scripts only. Call targets are stored as names, and only the first script object in a PEX file is indexed.
+- Source reading and text search need loose `.psc` files under Data. They do not read source from archives.
 - Archive index covers `.bsa` and `.ba2` files in the Data folder root.
 - Loose files are checked directly on `skyrim_asset_resolve` and `skyrim_asset_extract`. Loose files are not part of the search index.
 - Load order comes from text lists. It does not read MO2 profiles or Vortex state files directly.

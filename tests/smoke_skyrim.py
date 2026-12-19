@@ -71,6 +71,16 @@ def main() -> int:
             engine.nif_summary("meshes/architecture/whiterun/wrterrain/wrwaterpool01.nif"),
             1200,
         )
+        show("script_info Quest", engine.script_info("Quest", function="GetState"), 900)
+        show("find_scripts extends Quest", engine.find_scripts(extends="Quest", limit=3), 800)
+        show(
+            "find_scripts has_function OnPlayerLoadGame",
+            engine.find_scripts(has_function="OnPlayerLoadGame", limit=3),
+            800,
+        )
+        show("find_scripts calls RegisterForSingleUpdate", engine.find_scripts(calls="RegisterForSingleUpdate", limit=3), 800)
+        show("search_scripts SetObjectiveDisplayed", engine.search_scripts("SetObjectiveDisplayed", limit=3), 1000)
+        show("script_source Quest", engine.script_source("Quest", start_line=1, end_line=5), 800)
         try:
             engine.resolve("0xFF000001")
         except EngineError as exc:

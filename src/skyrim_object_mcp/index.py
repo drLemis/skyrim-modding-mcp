@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import hashlib
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -13,6 +16,7 @@ import bethkit as bk
 from .config import ARCHIVE_SUFFIXES
 from .ids import normalize_asset_path, plugin_key
 from .loadorder import OrderEntry
+from .pex import PexError, parse_pex
 
 SCHEMA_VERSION = "1"
 
@@ -76,9 +80,91 @@ CREATE TABLE IF NOT EXISTS nif_cache(
     payload TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pex_sources(
+    source_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    script_count INTEGER NOT NULL DEFAULT 0,
+    indexed_at REAL NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pex_scripts(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_key TEXT NOT NULL,
+    path TEXT NOT NULL,
+    script_name TEXT NOT NULL COLLATE NOCASE,
+    source_display TEXT NOT NULL,
+    is_loose INTEGER NOT NULL DEFAULT 0,
+    parent TEXT NOT NULL DEFAULT '',
+    doc TEXT NOT NULL DEFAULT '',
+    auto_state TEXT NOT NULL DEFAULT '',
+    user_flags INTEGER NOT NULL DEFAULT 0,
+    user_flag_names TEXT NOT NULL DEFAULT '[]',
+    source_file TEXT NOT NULL DEFAULT '',
+    compiled_at INTEGER NOT NULL DEFAULT 0,
+    compiler_user TEXT NOT NULL DEFAULT '',
+    compiler_machine TEXT NOT NULL DEFAULT '',
+    version TEXT NOT NULL DEFAULT '',
+    has_debug INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
+    property_count INTEGER NOT NULL DEFAULT 0,
+    function_count INTEGER NOT NULL DEFAULT 0,
+    variable_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pex_scripts_name ON pex_scripts(script_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_pex_scripts_parent ON pex_scripts(parent COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_pex_scripts_source ON pex_scripts(source_key);
+CREATE TABLE IF NOT EXISTS pex_functions(
+    script_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE,
+    state TEXT NOT NULL DEFAULT '',
+    return_type TEXT NOT NULL DEFAULT '',
+    flags INTEGER NOT NULL DEFAULT 0,
+    params TEXT NOT NULL DEFAULT '[]',
+    locals TEXT NOT NULL DEFAULT '[]',
+    doc TEXT NOT NULL DEFAULT '',
+    instruction_count INTEGER NOT NULL DEFAULT 0,
+    calls TEXT NOT NULL DEFAULT '[]',
+    lines TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_pex_functions_name ON pex_functions(name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_pex_functions_script ON pex_functions(script_id);
+CREATE TABLE IF NOT EXISTS pex_properties(
+    script_id INTEGER NOT NULL,
+    name TEXT NOT NULL COLLATE NOCASE,
+    type TEXT NOT NULL DEFAULT '',
+    flags INTEGER NOT NULL DEFAULT 0,
+    auto_var TEXT NOT NULL DEFAULT '',
+    doc TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_pex_properties_script ON pex_properties(script_id);
+CREATE INDEX IF NOT EXISTS idx_pex_properties_name ON pex_properties(name COLLATE NOCASE);
+CREATE TABLE IF NOT EXISTS pex_variables(
+    script_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT '',
+    default_value TEXT NOT NULL DEFAULT '',
+    user_flags INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_pex_variables_script ON pex_variables(script_id);
+CREATE TABLE IF NOT EXISTS psc_sources(
+    path TEXT PRIMARY KEY,
+    display_path TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_psc_sources_name ON psc_sources(file_name COLLATE NOCASE);
 """
 
 DROP_TABLES = (
+    "psc_sources",
+    "pex_variables",
+    "pex_properties",
+    "pex_functions",
+    "pex_scripts",
+    "pex_sources",
     "nif_cache",
     "object_cache",
     "entries",
@@ -469,6 +555,13 @@ def reconcile_index(
             conn.execute("DELETE FROM entries")
             conn.execute("DELETE FROM archives")
             conn.execute("DELETE FROM object_cache")
+            conn.execute("DELETE FROM nif_cache")
+            conn.execute("DELETE FROM pex_variables")
+            conn.execute("DELETE FROM pex_properties")
+            conn.execute("DELETE FROM pex_functions")
+            conn.execute("DELETE FROM pex_scripts")
+            conn.execute("DELETE FROM pex_sources")
+            conn.execute("DELETE FROM psc_sources")
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
@@ -587,9 +680,418 @@ def reconcile_index(
                     conn.execute("ROLLBACK")
                     raise
         progress.update(archives_done=position + 1)
-    progress.update(done=len(archive_files), current=None, phase="done")
+
+    reconcile_pex_sources(conn, data_dir, progress)
+    progress.update(done=0, total=0, current=None, phase="done")
     conn.execute(
         "INSERT INTO meta(key, value) VALUES('last_indexed_at', ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (str(time.time()),),
     )
+
+
+# ---------------------------------------------------------------------------
+# Papyrus scripts: compiled PEX metadata and loose PSC source text
+# ---------------------------------------------------------------------------
+
+
+def _delete_pex_source(conn: sqlite3.Connection, source_key: str) -> None:
+    ids = [
+        int(row["id"])
+        for row in conn.execute(
+            "SELECT id FROM pex_scripts WHERE source_key = ?", (source_key,)
+        )
+    ]
+    if not ids:
+        return
+    for table in ("pex_functions", "pex_properties", "pex_variables"):
+        conn.executemany(
+            f"DELETE FROM {table} WHERE script_id = ?", [(script_id,) for script_id in ids]
+        )
+    conn.executemany(
+        "DELETE FROM pex_scripts WHERE id = ?", [(script_id,) for script_id in ids]
+    )
+
+
+def _store_pex_script(
+    conn: sqlite3.Connection,
+    source_key: str,
+    source_display: str,
+    is_loose: bool,
+    rel_path: str,
+    script_name: str,
+    size: int,
+    parsed: dict,
+) -> int:
+    objects = parsed.get("objects") or []
+    obj = objects[0] if objects else {}
+    fmt = parsed.get("format", {})
+    source_file = str(fmt.get("sourceFile", ""))
+    display_name = script_name
+    if source_file:
+        candidate = Path(source_file.replace("\\", "/")).stem
+        if candidate.lower() == script_name.lower():
+            display_name = candidate
+    script_name = display_name
+    functions = obj.get("functions", [])
+    properties = obj.get("properties", [])
+    variables = obj.get("variables", [])
+    cur = conn.execute(
+        "INSERT INTO pex_scripts(source_key, path, script_name, source_display, "
+        "is_loose, parent, doc, auto_state, user_flags, user_flag_names, source_file, "
+        "compiled_at, compiler_user, compiler_machine, version, has_debug, size, "
+        "property_count, function_count, variable_count) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            source_key,
+            rel_path,
+            script_name,
+            source_display,
+            1 if is_loose else 0,
+            str(obj.get("parent", "")),
+            str(obj.get("doc", "")),
+            str(obj.get("autoState", "")),
+            int(obj.get("userFlags", 0)),
+            json.dumps(obj.get("userFlagNames", []), ensure_ascii=False),
+            str(fmt.get("sourceFile", "")),
+            int(fmt.get("compiledAt") or 0),
+            str(fmt.get("user", "")),
+            str(fmt.get("machine", "")),
+            f"{fmt.get('major')}.{fmt.get('minor')}",
+            1 if fmt.get("hasDebug") else 0,
+            int(size),
+            len(properties),
+            len(functions),
+            len(variables),
+        ),
+    )
+    script_id = int(cur.lastrowid)
+    if functions:
+        conn.executemany(
+            "INSERT INTO pex_functions(script_id, name, state, return_type, flags, "
+            "params, locals, doc, instruction_count, calls, lines) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    script_id,
+                    str(fn.get("name", "")),
+                    str(fn.get("state", "")),
+                    str(fn.get("returnType", "")),
+                    int(fn.get("flags", 0)),
+                    json.dumps(fn.get("params", []), ensure_ascii=False),
+                    json.dumps(fn.get("locals", []), ensure_ascii=False),
+                    str(fn.get("doc", "")),
+                    int(fn.get("instructionCount", 0)),
+                    json.dumps(fn.get("calls", []), ensure_ascii=False),
+                    json.dumps(fn.get("lines", [])) if fn.get("lines") else "",
+                )
+                for fn in functions
+            ],
+        )
+    if properties:
+        conn.executemany(
+            "INSERT INTO pex_properties(script_id, name, type, flags, auto_var, doc) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    script_id,
+                    str(prop.get("name", "")),
+                    str(prop.get("type", "")),
+                    int(prop.get("flags", 0)),
+                    str(prop.get("autoVar", "")),
+                    str(prop.get("doc", "")),
+                )
+                for prop in properties
+            ],
+        )
+    if variables:
+        conn.executemany(
+            "INSERT INTO pex_variables(script_id, name, type, default_value, user_flags) "
+            "VALUES(?, ?, ?, ?, ?)",
+            [
+                (
+                    script_id,
+                    str(var.get("name", "")),
+                    str(var.get("type", "")),
+                    json.dumps(var.get("default"), ensure_ascii=False),
+                    int(var.get("userFlags", 0)),
+                )
+                for var in variables
+            ],
+        )
+    return script_id
+
+
+def _write_psc_batch(conn: sqlite3.Connection, batch: list[tuple]) -> None:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.executemany(
+            "INSERT INTO psc_sources(path, display_path, file_name, content, size, mtime_ns) "
+            "VALUES(?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET "
+            "display_path=excluded.display_path, file_name=excluded.file_name, "
+            "content=excluded.content, size=excluded.size, mtime_ns=excluded.mtime_ns",
+            batch,
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def reconcile_pex_sources(
+    conn: sqlite3.Connection, data_dir: Path, progress: Progress
+) -> None:
+    """Index compiled .pex metadata from archives and loose files, plus loose .psc text."""
+    loose_pex: list[dict] = []
+    psc_files: list[dict] = []
+    try:
+        for root, dirs, names in os.walk(data_dir):
+            dirs.sort(key=str.lower)
+            for name in sorted(names, key=str.lower):
+                low = name.lower()
+                if not (low.endswith(".pex") or low.endswith(".psc")):
+                    continue
+                abs_path = Path(root) / name
+                try:
+                    st = abs_path.stat()
+                    display = abs_path.relative_to(data_dir).as_posix()
+                except OSError:
+                    continue
+                item = {
+                    "path": display.lower(),
+                    "display": display,
+                    "abs": abs_path,
+                    "size": int(st.st_size),
+                    "mtime_ns": int(st.st_mtime_ns),
+                }
+                if low.endswith(".pex"):
+                    loose_pex.append(item)
+                else:
+                    psc_files.append(item)
+    except OSError as exc:
+        progress.add_error(f"source scan: {exc}")
+
+    archive_files: list[Path] = []
+    try:
+        for child in sorted(data_dir.iterdir(), key=lambda p: p.name.lower()):
+            try:
+                if child.is_file() and child.suffix.lower() in ARCHIVE_SUFFIXES:
+                    archive_files.append(child)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+    pex_counts: dict[str, int] = {}
+    for path in archive_files:
+        key = path.name.lower()
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM entries WHERE archive = ? AND path LIKE '%.pex'",
+            (key,),
+        ).fetchone()
+        pex_counts[key] = int(row["n"] or 0)
+
+    total_pex = sum(pex_counts.values()) + len(loose_pex)
+    progress.update(phase="pex", done=0, total=total_pex, current=None)
+    existing_sources = {
+        row["source_key"]: dict(row)
+        for row in conn.execute("SELECT * FROM pex_sources")
+    }
+    active_keys = {
+        f"archive:{path.name.lower()}"
+        for path in archive_files
+        if pex_counts.get(path.name.lower(), 0) > 0
+    }
+    active_keys.add("loose")
+    for key in list(existing_sources):
+        if key.startswith("archive:") and key not in active_keys:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _delete_pex_source(conn, key)
+                conn.execute("DELETE FROM pex_sources WHERE source_key = ?", (key,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    done = 0
+    for path in archive_files:
+        display = path.name
+        key = display.lower()
+        source_key = f"archive:{key}"
+        count_expected = pex_counts.get(key, 0)
+        if count_expected == 0:
+            continue
+        try:
+            size, mtime_ns = stat_key(path)
+        except OSError as exc:
+            progress.add_error(f"{display}: {exc}")
+            continue
+        identity = f"{size}:{mtime_ns}"
+        existing = existing_sources.get(source_key)
+        if existing is not None and existing["identity"] == identity:
+            done += count_expected
+            progress.update(done=min(done, total_pex), current=display)
+            continue
+        progress.update(current=display)
+        archive = bk.Archive.open(path)
+        try:
+            names = [
+                str(item.path)
+                for item in archive.entries()
+                if str(item.path).lower().endswith(".pex")
+            ]
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _delete_pex_source(conn, source_key)
+                stored = 0
+                for raw_path in names:
+                    done += 1
+                    try:
+                        data = archive.extract(raw_path)
+                        if data is None:
+                            raise PexError("archive returned no data")
+                        parsed = parse_pex(bytes(data))
+                    except Exception as exc:
+                        progress.add_error(f"{display}:{raw_path}: {exc}")
+                        continue
+                    rel = normalize_asset_path(raw_path)
+                    script_name = Path(str(raw_path).replace("\\", "/")).stem
+                    _store_pex_script(
+                        conn, source_key, display, False, rel, script_name, len(data), parsed
+                    )
+                    stored += 1
+                    if done % 200 == 0:
+                        progress.update(done=min(done, total_pex), current=raw_path)
+                conn.execute(
+                    "INSERT INTO pex_sources(source_key, kind, name, identity, script_count, indexed_at) "
+                    "VALUES(?, 'archive', ?, ?, ?, ?) ON CONFLICT(source_key) DO UPDATE SET "
+                    "kind=excluded.kind, name=excluded.name, identity=excluded.identity, "
+                    "script_count=excluded.script_count, indexed_at=excluded.indexed_at",
+                    (source_key, display, identity, stored, time.time()),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            archive.close()
+        progress.update(done=min(done, total_pex), current=None)
+
+    loose_identity = (
+        hashlib.sha1(
+            "|".join(
+                f"{item['path']}:{item['size']}:{item['mtime_ns']}" for item in loose_pex
+            ).encode("utf-8")
+        ).hexdigest()
+        if loose_pex
+        else "empty"
+    )
+    existing_loose = existing_sources.get("loose")
+    if not loose_pex:
+        if existing_loose is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                _delete_pex_source(conn, "loose")
+                conn.execute("DELETE FROM pex_sources WHERE source_key = 'loose'")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+    elif existing_loose is None or existing_loose["identity"] != loose_identity:
+        progress.update(current="loose scripts")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _delete_pex_source(conn, "loose")
+            stored = 0
+            for item in loose_pex:
+                done += 1
+                try:
+                    data = item["abs"].read_bytes()
+                    parsed = parse_pex(data)
+                except Exception as exc:
+                    progress.add_error(f"{item['display']}: {exc}")
+                    continue
+                script_name = Path(item["display"]).stem
+                _store_pex_script(
+                    conn, "loose", "loose", True, item["path"], script_name, len(data), parsed
+                )
+                stored += 1
+            conn.execute(
+                "INSERT INTO pex_sources(source_key, kind, name, identity, script_count, indexed_at) "
+                "VALUES('loose', 'loose', 'loose', ?, ?, ?) ON CONFLICT(source_key) DO UPDATE SET "
+                "identity=excluded.identity, script_count=excluded.script_count, "
+                "indexed_at=excluded.indexed_at",
+                (loose_identity, stored, time.time()),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    else:
+        done += len(loose_pex)
+    progress.update(done=min(done, total_pex), current=None)
+
+    # Loose .psc source text.
+    progress.update(phase="psc", done=0, total=len(psc_files), current=None)
+    existing_psc = {
+        row["path"]: (int(row["size"]), int(row["mtime_ns"]))
+        for row in conn.execute("SELECT path, size, mtime_ns FROM psc_sources")
+    }
+    current_keys = {item["path"] for item in psc_files}
+    removed = [key for key in existing_psc if key not in current_keys]
+    if removed:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.executemany(
+                "DELETE FROM psc_sources WHERE path = ?", [(key,) for key in removed]
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    changed = [
+        item
+        for item in psc_files
+        if existing_psc.get(item["path"]) != (item["size"], item["mtime_ns"])
+    ]
+    processed = len(psc_files) - len(changed)
+    progress.update(done=processed)
+
+    def _read_one(item: dict) -> tuple[dict, str | None, OSError | None]:
+        try:
+            raw = item["abs"].read_bytes()
+            return item, raw.decode("utf-8", "replace"), None
+        except OSError as exc:
+            return item, None, exc
+
+    if changed:
+        batch: list[tuple] = []
+        done_psc = processed
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(16, max(1, len(changed)))
+        ) as pool:
+            for item, text, error in pool.map(_read_one, changed):
+                done_psc += 1
+                if error is not None:
+                    progress.add_error(f"{item['display']}: {error}")
+                else:
+                    batch.append(
+                        (
+                            item["path"],
+                            item["display"],
+                            Path(item["path"]).name.lower(),
+                            text,
+                            item["size"],
+                            item["mtime_ns"],
+                        )
+                    )
+                if len(batch) >= 500:
+                    _write_psc_batch(conn, batch)
+                    batch.clear()
+                    progress.update(done=done_psc, current=item["display"])
+            if batch:
+                _write_psc_batch(conn, batch)
+                batch.clear()
+                progress.update(done=done_psc)
+    progress.update(done=len(psc_files), current=None)

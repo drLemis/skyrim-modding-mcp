@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -124,6 +126,41 @@ def _escape_like(term: str) -> str:
 def _name_matches(name: str, terms: list[str]) -> bool:
     low = name.lower()
     return any(term in low for term in terms)
+
+
+def _iso_time(timestamp: Any) -> str | None:
+    try:
+        value = int(timestamp)
+    except (TypeError, ValueError):
+        return None
+    if value < 315532800 or value > 4102444800:  # outside 1980..2100
+        return None
+    try:
+        return datetime.fromtimestamp(value, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _script_name_key(value: str) -> str:
+    """Return a lowercase script base name without directories or extension."""
+    text = str(value).strip().strip('"').replace("\\", "/").lower()
+    if text.startswith("data/"):
+        text = text[5:]
+    base = text.rsplit("/", 1)[-1]
+    for suffix in (".pex", ".psc"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    return base.strip()
+
+
+def _script_path_key(value: str) -> str:
+    """Normalize a script path argument to a lowercase .psc path."""
+    text = normalize_asset_path(str(value).strip().strip('"'))
+    for suffix in (".pex", ".psc"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+            break
+    return text + ".psc"
 
 
 def _collect_nested_matches(
@@ -1361,3 +1398,505 @@ class Engine:
             }
             out.update(result)
             return out
+
+    # --------------------------------------------------------------- scripts
+
+    def _archive_priority(self, display: str, plugin_rows: dict[str, dict]) -> int:
+        stem = str(display).lower()
+        for suffix in (".bsa", ".ba2"):
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+        best = 0
+        for name_key, row in plugin_rows.items():
+            plugin_stem = name_key.rsplit(".", 1)[0]
+            if plugin_stem == stem:
+                best = max(best, int(row["load_index"]) + 1)
+        return best
+
+    def _sort_pex_rows(self, rows: list[dict]) -> list[dict]:
+        plugin_rows = self._plugin_rows()
+
+        def sort_key(row: dict):
+            loose = 0 if int(row["is_loose"]) else 1
+            priority = (
+                10_000 if int(row["is_loose"]) else self._archive_priority(str(row["source_display"]), plugin_rows)
+            )
+            return (loose, -priority, str(row["source_display"]).lower(), int(row["id"]))
+
+        return sorted(rows, key=sort_key)
+
+    def _pick_pex_row(self, rows: list[dict]) -> dict:
+        return self._sort_pex_rows(rows)[0]
+
+    def script_info(
+        self,
+        script: str,
+        archive: str | None = None,
+        function: str | None = None,
+        max_chars: int = MAX_FIELD_CHARS_DEFAULT,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            text = str(script).strip()
+            name_key = _script_name_key(text)
+            if not name_key:
+                raise EngineError("Script name is empty.")
+            raw_path = text.strip().strip('"').replace("\\", "/").lower()
+            if raw_path.startswith("data/"):
+                raw_path = raw_path[5:]
+            has_dir = "/" in raw_path
+            conn = self._db().conn
+            rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM pex_scripts WHERE script_name = ? COLLATE NOCASE", (name_key,)
+                )
+            ]
+            if has_dir and rows:
+                stem = raw_path
+                for suffix in (".pex", ".psc"):
+                    if stem.endswith(suffix):
+                        stem = stem[: -len(suffix)]
+                        break
+                path_rows = [row for row in rows if str(row["path"]).rsplit(".", 1)[0] == stem]
+                if path_rows:
+                    rows = path_rows
+            if archive:
+                wanted = archive_key(archive)
+                filtered = [
+                    row
+                    for row in rows
+                    if archive_key(str(row["source_display"])) == wanted
+                    or str(row["source_key"]).lower() == f"archive:{wanted}"
+                ]
+                if not filtered:
+                    available = sorted({str(row["source_display"]) for row in rows})
+                    raise EngineError(
+                        f"Archive '{archive}' does not provide script '{text}'. "
+                        f"Available sources: {available or 'none'}."
+                    )
+                rows = filtered
+            if not rows:
+                sources_count = conn.execute("SELECT COUNT(*) AS n FROM pex_sources").fetchone()["n"]
+                if not sources_count:
+                    raise EngineError(
+                        "The compiled script index is empty. The index may still be building; "
+                        "call skyrim_status to check indexing."
+                    )
+                like = f"%{_escape_like(name_key)}%"
+                suggestions = conn.execute(
+                    "SELECT DISTINCT script_name FROM pex_scripts WHERE script_name LIKE ? ESCAPE '\\' "
+                    "ORDER BY LENGTH(script_name), script_name LIMIT 6",
+                    (like,),
+                ).fetchall()
+                exc = EngineError(
+                    f"No compiled script named '{text}' is indexed. "
+                    "Pass a script name such as Quest or a path such as source\\scripts\\quest.psc."
+                )
+                exc.suggestions = [str(row["script_name"]) for row in suggestions]  # type: ignore[attr-defined]
+                raise exc
+
+            row = self._pick_pex_row(rows)
+            script_id = int(row["id"])
+            function_rows = conn.execute(
+                "SELECT * FROM pex_functions WHERE script_id = ? ORDER BY rowid", (script_id,)
+            ).fetchall()
+            property_rows = conn.execute(
+                "SELECT * FROM pex_properties WHERE script_id = ? ORDER BY rowid", (script_id,)
+            ).fetchall()
+            variable_rows = conn.execute(
+                "SELECT * FROM pex_variables WHERE script_id = ? ORDER BY rowid", (script_id,)
+            ).fetchall()
+
+            properties: list[dict] = []
+            for row_p in property_rows:
+                flags = int(row_p["flags"])
+                access = [name for bit, name in ((1, "read"), (2, "write"), (4, "auto")) if flags & bit]
+                item: dict[str, Any] = {
+                    "name": row_p["name"],
+                    "type": row_p["type"],
+                    "flags": access,
+                }
+                if row_p["doc"]:
+                    item["doc"] = row_p["doc"]
+                properties.append(item)
+
+            variables = [
+                {
+                    "name": row_v["name"],
+                    "type": row_v["type"],
+                    "default": json.loads(row_v["default_value"]),
+                }
+                for row_v in variable_rows
+            ]
+
+            filter_term = function.strip().lower() if function and str(function).strip() else None
+            budget = max(1000, min(int(max_chars), 60000))
+            functions: list[dict] = []
+            omitted: list[str] = []
+            used = 0
+            all_names: list[str] = []
+            for row_f in function_rows:
+                fname = str(row_f["name"])
+                if filter_term is not None:
+                    all_names.append(fname)
+                    if filter_term not in fname.lower():
+                        continue
+                params = json.loads(row_f["params"] or "[]")
+                calls = json.loads(row_f["calls"] or "[]")
+                flags = int(row_f["flags"])
+                f_item: dict[str, Any] = {
+                    "name": fname,
+                    "returnType": row_f["return_type"],
+                    "params": [f"{param.get('name')}: {param.get('type')}" for param in params],
+                }
+                if row_f["state"]:
+                    f_item["state"] = row_f["state"]
+                if flags & 2:
+                    f_item["native"] = True
+                if flags & 1:
+                    f_item["global"] = True
+                if row_f["doc"]:
+                    f_item["doc"] = row_f["doc"]
+                if calls:
+                    f_item["calls"] = calls
+                if row_f["lines"]:
+                    try:
+                        f_item["lines"] = json.loads(row_f["lines"])
+                    except ValueError:
+                        pass
+                piece = len(json.dumps(f_item, ensure_ascii=False))
+                if functions and used + piece > budget:
+                    omitted.append(fname)
+                    continue
+                functions.append(f_item)
+                used += piece + 2
+
+            compiled_at = int(row["compiled_at"] or 0)
+            out: dict[str, Any] = {
+                "ok": True,
+                "script": str(row["script_name"]),
+                "parent": str(row["parent"]),
+                "source": (
+                    {"kind": "loose", "path": str(row["path"])}
+                    if int(row["is_loose"])
+                    else {"kind": "archive", "archive": str(row["source_display"])}
+                ),
+            }
+            if len(rows) > 1:
+                out["sources"] = sorted(
+                    {"loose" if int(item["is_loose"]) else str(item["source_display"]) for item in rows}
+                )
+            if row["doc"]:
+                out["doc"] = row["doc"]
+            if row["auto_state"]:
+                out["autoState"] = row["auto_state"]
+            try:
+                flag_names = json.loads(row["user_flag_names"] or "[]")
+            except ValueError:
+                flag_names = []
+            if flag_names:
+                out["userFlags"] = flag_names
+            if row["source_file"]:
+                out["sourceFile"] = row["source_file"]
+            if compiled_at:
+                out["compiledAt"] = _iso_time(compiled_at) or compiled_at
+            if row["compiler_user"]:
+                out["compiledBy"] = row["compiler_user"]
+            source_text = conn.execute(
+                "SELECT display_path FROM psc_sources WHERE file_name = ? COLLATE NOCASE "
+                "ORDER BY LENGTH(display_path), display_path LIMIT 1",
+                (f"{name_key}.psc",),
+            ).fetchone()
+            if source_text is not None:
+                out["sourceTextPath"] = str(source_text["display_path"])
+            if variables:
+                out["variables"] = variables
+            out["properties"] = properties
+            out["functions"] = functions
+            out["functionCount"] = len(function_rows)
+            if filter_term is not None and not functions and (not omitted):
+                out["availableFunctions"] = sorted(set(all_names))[:80]
+                out["hint"] = (
+                    "No function name matched. Use one of availableFunctions or omit function."
+                )
+            elif omitted:
+                out["truncated"] = True
+                out["omittedFunctions"] = omitted[:80]
+                out["hint"] = (
+                    "Response reached max_chars. Pass function with a function-name substring "
+                    "or raise max_chars."
+                )
+            return out
+
+    def find_scripts(
+        self,
+        query: str | None = None,
+        extends: str | None = None,
+        has_function: str | None = None,
+        has_property: str | None = None,
+        calls: str | None = None,
+        limit: int = 30,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            if not any(
+                value and str(value).strip()
+                for value in (query, extends, has_function, has_property, calls)
+            ):
+                raise EngineError(
+                    "Provide at least one filter: query, extends, has_function, "
+                    "has_property, or calls."
+                )
+            conn = self._db().conn
+            where: list[str] = []
+            params: list[Any] = []
+            q = str(query).strip() if query else ""
+            if q:
+                where.append("s.script_name LIKE ? ESCAPE '\\'")
+                params.append(f"%{_escape_like(q)}%")
+            fn = str(has_function).strip() if has_function else ""
+            if fn:
+                where.append(
+                    "EXISTS (SELECT 1 FROM pex_functions f WHERE f.script_id = s.id "
+                    "AND f.name = ? COLLATE NOCASE)"
+                )
+                params.append(fn)
+            prop = str(has_property).strip() if has_property else ""
+            if prop:
+                where.append(
+                    "EXISTS (SELECT 1 FROM pex_properties p WHERE p.script_id = s.id "
+                    "AND p.name = ? COLLATE NOCASE)"
+                )
+                params.append(prop)
+            call_term = str(calls).strip() if calls else ""
+            if call_term:
+                where.append(
+                    "EXISTS (SELECT 1 FROM pex_functions f WHERE f.script_id = s.id "
+                    "AND f.calls LIKE ? ESCAPE '\\')"
+                )
+                params.append(f"%{_escape_like(call_term)}%")
+            sql = "SELECT s.* FROM pex_scripts s"
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY s.script_name COLLATE NOCASE, s.id"
+            rows = [dict(row) for row in conn.execute(sql, params)]
+
+            descendants: set[str] | None = None
+            ext = str(extends).strip() if extends else ""
+            if ext:
+                target = _script_name_key(ext)
+                parent_rows = conn.execute(
+                    "SELECT LOWER(script_name) AS name, LOWER(parent) AS parent FROM pex_scripts"
+                ).fetchall()
+                children: dict[str, set[str]] = {}
+                for item in parent_rows:
+                    children.setdefault(str(item["parent"]), set()).add(str(item["name"]))
+                seen: set[str] = set()
+                stack = [target]
+                while stack:
+                    current = stack.pop()
+                    for child in children.get(current, ()):
+                        if child not in seen:
+                            seen.add(child)
+                            stack.append(child)
+                descendants = seen
+
+            if descendants is not None:
+                rows = [row for row in rows if str(row["script_name"]).lower() in descendants]
+            grouped: dict[str, list[dict]] = {}
+            for row in rows:
+                grouped.setdefault(str(row["script_name"]).lower(), []).append(row)
+            chosen = [self._pick_pex_row(group) for group in grouped.values()]
+            chosen.sort(key=lambda row: (str(row["script_name"]).lower(), str(row["source_display"]).lower()))
+            cap = max(1, min(int(limit), 100))
+            results = []
+            for row in chosen[:cap]:
+                results.append(
+                    {
+                        "script": str(row["script_name"]),
+                        "parent": str(row["parent"]),
+                        "source": "loose" if int(row["is_loose"]) else str(row["source_display"]),
+                        "functions": int(row["function_count"]),
+                        "properties": int(row["property_count"]),
+                    }
+                )
+            out: dict[str, Any] = {
+                "ok": True,
+                "count": len(results),
+                "totalMatched": len(chosen),
+                "truncated": len(chosen) > cap,
+                "results": results,
+            }
+            if not chosen and conn.execute("SELECT COUNT(*) AS n FROM pex_sources").fetchone()["n"] == 0:
+                out["hint"] = (
+                    "The compiled script index is empty. The index may still be building; "
+                    "call skyrim_status to check indexing."
+                )
+            return out
+
+    def script_source(
+        self,
+        script: str | None = None,
+        path: str | None = None,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_lines: int = 120,
+        max_chars: int = 12000,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            if not script and not path:
+                raise EngineError("Pass script (a source script name) or path.")
+            conn = self._db().conn
+            rows: list[Any] = []
+            if path:
+                key = _script_path_key(path)
+                rows = conn.execute(
+                    "SELECT path, display_path, content FROM psc_sources WHERE path = ?", (key,)
+                ).fetchall()
+            else:
+                raw = str(script).strip().strip('"').replace("\\", "/")
+                name_key = _script_name_key(str(script))
+                if "/" in raw:
+                    key = _script_path_key(raw)
+                    rows = conn.execute(
+                        "SELECT path, display_path, content FROM psc_sources WHERE path = ?", (key,)
+                    ).fetchall()
+                if not rows:
+                    rows = conn.execute(
+                        "SELECT path, display_path, content FROM psc_sources "
+                        "WHERE file_name = ? COLLATE NOCASE ORDER BY LENGTH(display_path), display_path",
+                        (f"{name_key}.psc",),
+                    ).fetchall()
+            if not rows:
+                total = int(conn.execute("SELECT COUNT(*) AS n FROM psc_sources").fetchone()["n"])
+                if total == 0:
+                    raise EngineError(
+                        "No loose .psc source files are indexed under the Data folder. "
+                        "Compiled PEX metadata tools still work; source text needs loose .psc files."
+                    )
+                term = _script_name_key(str(path or script or ""))
+                suggestions = conn.execute(
+                    "SELECT DISTINCT display_path FROM psc_sources WHERE file_name LIKE ? ESCAPE '\\' "
+                    "ORDER BY LENGTH(display_path), display_path LIMIT 6",
+                    (f"%{_escape_like(term)}%",),
+                ).fetchall()
+                exc = EngineError(
+                    f"No loose .psc source file matches '{path or script}'. "
+                    "Pass a script file name such as Quest or a path such as source\\scripts\\quest.psc."
+                )
+                exc.suggestions = [str(item["display_path"]) for item in suggestions]  # type: ignore[attr-defined]
+                raise exc
+
+            row = rows[0]
+            content = str(row["content"])
+            lines = content.splitlines()
+            total_lines = len(lines)
+            start = max(1, int(start_line) if start_line is not None else 1)
+            if start > total_lines:
+                raise EngineError(
+                    f"start_line {start} is beyond the file length of {total_lines} lines for {row['display_path']}."
+                )
+            end = total_lines if end_line is None else min(total_lines, int(end_line))
+            if end < start:
+                raise EngineError(f"end_line {end} is before start_line {start}.")
+            max_lines_clamped = max(1, min(int(max_lines), 400))
+            last_allowed = min(end, start + max_lines_clamped - 1)
+            budget = max(500, min(int(max_chars), 30000))
+            out_lines: list[dict] = []
+            used = 0
+            last_returned = start - 1
+            for number in range(start, last_allowed + 1):
+                text_line = lines[number - 1]
+                if len(text_line) > 1000:
+                    text_line = text_line[:1000] + "...<line trimmed>"
+                piece = len(text_line) + 20
+                if out_lines and used + piece > budget:
+                    break
+                out_lines.append({"line": number, "text": text_line})
+                used += piece
+                last_returned = number
+
+            out: dict[str, Any] = {
+                "ok": True,
+                "script": Path(str(row["display_path"])).stem,
+                "path": str(row["display_path"]),
+                "totalLines": total_lines,
+                "startLine": start,
+                "endLine": last_returned,
+                "lines": out_lines,
+                "truncated": last_returned < end,
+            }
+            if len(rows) > 1:
+                out["otherPaths"] = [str(item["display_path"]) for item in rows[1:6]]
+            if out["truncated"]:
+                out["hint"] = (
+                    f"Pass start_line={last_returned + 1} to read the next part, or set path to "
+                    "choose another matching source file."
+                )
+            return out
+
+    def search_scripts(
+        self,
+        pattern: str,
+        path_filter: str | None = None,
+        case_sensitive: bool = False,
+        regex: bool = False,
+        limit: int = 30,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            text = str(pattern)
+            if not text.strip():
+                raise EngineError("Search pattern is empty.")
+            conn = self._db().conn
+            total_rows = int(conn.execute("SELECT COUNT(*) AS n FROM psc_sources").fetchone()["n"])
+            if total_rows == 0:
+                raise EngineError(
+                    "No loose .psc source files are indexed under the Data folder, so text "
+                    "search has nothing to scan. PEX metadata tools still work."
+                )
+            sql = "SELECT display_path, content FROM psc_sources"
+            params: list[Any] = []
+            if path_filter and str(path_filter).strip():
+                needle = normalize_asset_path(str(path_filter))
+                sql += " WHERE LOWER(display_path) LIKE ? ESCAPE '\\'"
+                params.append(f"%{_escape_like(needle)}%")
+            sql += " ORDER BY display_path COLLATE NOCASE"
+            rows = conn.execute(sql, params).fetchall()
+            flags = 0 if case_sensitive else re.IGNORECASE
+            try:
+                compiled = re.compile(text if regex else re.escape(text), flags)
+            except re.error as exc:
+                raise EngineError(f"Invalid regular expression: {exc}") from exc
+            cap = max(1, min(int(limit), 100))
+            matches: list[dict] = []
+            truncated = False
+            files_scanned = 0
+            for row in rows:
+                files_scanned += 1
+                content = str(row["content"])
+                for number, line in enumerate(content.splitlines(), 1):
+                    if not compiled.search(line):
+                        continue
+                    if len(matches) >= cap:
+                        truncated = True
+                        break
+                    snippet = line.strip()
+                    if len(snippet) > 240:
+                        snippet = snippet[:240] + "...<trimmed>"
+                    matches.append(
+                        {"path": str(row["display_path"]), "line": number, "text": snippet}
+                    )
+                if truncated:
+                    break
+            return {
+                "ok": True,
+                "pattern": text,
+                "returned": len(matches),
+                "truncated": truncated,
+                "filesSearched": files_scanned,
+                "filesTotal": len(rows),
+                "matches": matches,
+            }

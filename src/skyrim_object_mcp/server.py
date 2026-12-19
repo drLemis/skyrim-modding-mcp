@@ -28,6 +28,12 @@ Workflow:
 4. skyrim_find_records searches EditorIDs by substring, a signature such as WATR, or a plugin name.
 5. skyrim_find_assets, skyrim_asset_resolve, and skyrim_asset_extract work with loose files and BSA archive entries by path. They never return file bytes.
 6. skyrim_nif_summary and skyrim_nif_query decode NIF materials and animation controllers from a record model path. Use them for mesh-driven values such as UV scroll keys, shader UV scale, and texture lists.
+7. skyrim_script_info, skyrim_find_scripts, skyrim_script_source, and skyrim_search_scripts cover compiled Papyrus metadata and loose .psc source text. Use them for script properties, function signatures, events, call targets, and source examples.
+
+Papyrus notes:
+- skyrim_script_info reads an indexed compiled .pex: parent, properties, variables, states, functions, params, native flags, call targets, and source line ranges. It does not need to re-extract the script.
+- skyrim_find_scripts filters by name substring, extends (includes transitive subclasses), defined function, property name, or call target substring.
+- skyrim_script_source and skyrim_search_scripts need loose .psc files under Data. The server indexes and caches their text in SQLite.
 
 NIF notes:
 - Pass the model path from skyrim_resolve or skyrim_fields, for example "Effects\\FXNecroTendrilRing.nif". Loose files win over archive entries unless archive names one.
@@ -274,6 +280,119 @@ def skyrim_nif_query(
             limit=limit,
             max_chars=max_chars,
             archive=archive,
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_script_info(
+    ctx: Context[AppContext],
+    script: str,
+    archive: str | None = None,
+    function: str | None = None,
+    max_chars: int = 16000,
+) -> dict[str, Any]:
+    """Return compiled Papyrus metadata for one script from the indexed .pex files.
+
+    script accepts a script name such as "Quest", "source\\scripts\\quest.psc", or "scripts/quest.pex".
+    The reply lists parent class, properties with types and read/write/auto flags, variables with defaults, and functions with parameters, return type, native/global flags, doc text, call targets, and debug source line ranges.
+    function filters functions by a name substring to keep large scripts small. If no filter matches, availableFunctions lists the names.
+    Example uses: confirm a function signature before hooking it from an SKSE plugin, check which properties a Quest or ReferenceAlias script defines, or list the call targets of a script function.
+    """
+    return _call(
+        ctx,
+        lambda engine: engine.script_info(
+            script, archive=archive, function=function, max_chars=max_chars
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_find_scripts(
+    ctx: Context[AppContext],
+    query: str | None = None,
+    extends: str | None = None,
+    has_function: str | None = None,
+    has_property: str | None = None,
+    calls: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Search indexed compiled scripts. All filters combine with AND.
+
+    query is a substring of the script name.
+    extends matches direct and indirect subclasses of that parent class, for example extends="Quest" or extends="ObjectReference".
+    has_function matches scripts that define the exact function name, including events such as OnInit or OnActivate.
+    has_property matches scripts that define the exact property name.
+    calls matches scripts with a function that calls a target containing the substring, such as calls="Game.GetPlayer" or calls="SetObjectiveDisplayed".
+    Returns compact rows: script, parent, source, function count, and property count.
+    """
+    return _call(
+        ctx,
+        lambda engine: engine.find_scripts(
+            query=query,
+            extends=extends,
+            has_function=has_function,
+            has_property=has_property,
+            calls=calls,
+            limit=limit,
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_script_source(
+    ctx: Context[AppContext],
+    script: str | None = None,
+    path: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    max_lines: int = 120,
+    max_chars: int = 12000,
+) -> dict[str, Any]:
+    """Return numbered lines of one loose .psc source file from the indexed source text.
+
+    Pass script with a name such as "Quest" or a path such as "source\\scripts\\quest.psc", or pass path directly.
+    start_line and end_line select a line range. Omit them to read from line 1.
+    Output is bounded by max_lines, max_chars, and truncated flags. Use it to read a function body or confirm source details.
+    Compiled .pex metadata is available through skyrim_script_info even when no .psc source exists.
+    """
+    return _call(
+        ctx,
+        lambda engine: engine.script_source(
+            script=script,
+            path=path,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+            max_chars=max_chars,
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_search_scripts(
+    ctx: Context[AppContext],
+    pattern: str,
+    path_filter: str | None = None,
+    case_sensitive: bool = False,
+    regex: bool = False,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Search loose .psc source text for a literal string or regular expression and return path, line number, and matching line.
+
+    pattern is plain text by default, case-insensitive. Set regex=true for a Python regular expression and case_sensitive=true for exact case.
+    path_filter limits the scan to paths containing that substring, for example "quest" or "source/scripts".
+    The scan reads the indexed SQLite text, so it does not touch disk per file. Results stop at limit and report truncated.
+    Use it to find vanilla examples of a function, event, or property, such as "SetObjectiveDisplayed" or "RegisterForSingleUpdate".
+    """
+    return _call(
+        ctx,
+        lambda engine: engine.search_scripts(
+            pattern,
+            path_filter=path_filter,
+            case_sensitive=case_sensitive,
+            regex=regex,
+            limit=limit,
         ),
     )
 
