@@ -2877,3 +2877,22 @@ class Engine:
         if payload.get("warnings"):
             out["warnings"] = payload["warnings"]
         return out
+
+    # ------------------------------------------------------- override compare
+
+    def compare_record(
+        self,
+        query: Any,
+        plugins: list[str],
+        plugin: str | None = None,
+        reference_plugin: str | None = None,
+    ) -> dict:
+        from .compare import compare_engine_record
+
+        return compare_engine_record(
+            self,
+            query,
+            plugins,
+            plugin=plugin,
+            reference_plugin=reference_plugin,
+        )
