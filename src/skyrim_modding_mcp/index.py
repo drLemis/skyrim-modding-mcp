@@ -15,6 +15,12 @@ import bethkit as bk
 
 from .config import ARCHIVE_SUFFIXES, bounds_dir
 from .ids import normalize_asset_path, plugin_key
+from .index_features import (
+    clear_feature_caches,
+    drop_feature_objects,
+    ensure_feature_marker,
+    ensure_feature_schema,
+)
 from .loadorder import OrderEntry
 from .pex import PexError, parse_pex
 from .references import (
@@ -211,6 +217,8 @@ class Store:
         ).fetchone()
         if version is not None and version["value"] != SCHEMA_VERSION:
             self._reset_schema()
+        ensure_feature_schema(self.conn)
+        ensure_feature_marker(self.conn)
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)",
             (SCHEMA_VERSION,),
@@ -221,6 +229,7 @@ class Store:
         try:
             for table in DROP_TABLES:
                 self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+            drop_feature_objects(self.conn)
             self.conn.execute("COMMIT")
         except Exception:
             self.conn.execute("ROLLBACK")
@@ -576,6 +585,7 @@ def reconcile_index(
             conn.execute("DELETE FROM pex_sources")
             conn.execute("DELETE FROM psc_sources")
             conn.execute("DELETE FROM ref_cache")
+            clear_feature_caches(conn)
             conn.execute("COMMIT")
         except Exception:
             conn.execute("ROLLBACK")
