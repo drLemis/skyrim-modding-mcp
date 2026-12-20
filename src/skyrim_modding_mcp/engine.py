@@ -41,9 +41,12 @@ from .ids import (
 )
 from .index import PLACED_SIGS, Progress, Store, reconcile_index
 from .loadorder import OrderEntry, auto_mode_warnings, build_load_order
-from .nif import NifError, parse_nif
+from .nif import GEOMETRY_BLOCK_TYPES, NifError, parse_nif
+from .nif import enrich_block as enrich_nif_block
 from .nif import find_blocks as find_nif_blocks
 from .nif import summarize as summarize_nif
+
+NIF_CACHE_PREFIX = "nif:v2:"
 from .references import bounds_file_path, scan_plugin_references
 
 MAX_PLUGIN_HANDLES = 4
@@ -1574,7 +1577,10 @@ class Engine:
     # ------------------------------------------------------------------- nif
 
     def _load_nif(
-        self, path: str, archive: str | None = None
+        self,
+        path: str,
+        archive: str | None = None,
+        geometry_fields: frozenset[str] | None = None,
     ) -> tuple[dict, dict, str, str | None]:
         requested = normalize_asset_path(path)
         try:
@@ -1650,33 +1656,37 @@ class Engine:
                 st = loose_path.stat()
             except OSError as exc:
                 raise EngineError(f"Cannot read loose file {loose_path}: {exc}") from exc
-            cache_key = f"nif:loose:{norm}:{int(st.st_size)}:{int(st.st_mtime_ns)}"
+            cache_key = (
+                f"{NIF_CACHE_PREFIX}loose:{norm}:{int(st.st_size)}:{int(st.st_mtime_ns)}"
+            )
             source: dict[str, Any] = {"kind": "loose", "path": str(loose_path)}
         else:
             assert chosen_row is not None
             display = str(chosen_row["archive_display"])
             cache_key = (
-                f"nif:archive:{norm}:{archive_key(display)}:"
+                f"{NIF_CACHE_PREFIX}archive:{norm}:{archive_key(display)}:"
                 f"{int(chosen_row['archive_mtime_ns'])}:{int(chosen_row['size'])}:"
                 f"{chosen_row['raw_path']}"
             )
             source = {"kind": "archive", "archive": display}
 
-        cached = self._nif_mem.get(cache_key)
-        if cached is not None:
-            self._nif_mem.move_to_end(cache_key)
-            parsed, cached_source = cached
-            return parsed, dict(cached_source), norm, requested_path
-        row = conn.execute(
-            "SELECT payload FROM nif_cache WHERE key = ?", (cache_key,)
-        ).fetchone()
-        if row is not None:
-            try:
-                parsed = json.loads(row["payload"])
-                self._remember_nif(cache_key, parsed, source)
-                return parsed, source, norm, requested_path
-            except ValueError:
-                pass
+        raw_mode = geometry_fields is not None
+        if not raw_mode:
+            cached = self._nif_mem.get(cache_key)
+            if cached is not None:
+                self._nif_mem.move_to_end(cache_key)
+                parsed, cached_source = cached
+                return parsed, dict(cached_source), norm, requested_path
+            row = conn.execute(
+                "SELECT payload FROM nif_cache WHERE key = ?", (cache_key,)
+            ).fetchone()
+            if row is not None:
+                try:
+                    parsed = json.loads(row["payload"])
+                    self._remember_nif(cache_key, parsed, source)
+                    return parsed, source, norm, requested_path
+                except ValueError:
+                    pass
 
         if chosen_loose:
             try:
@@ -1701,17 +1711,20 @@ class Engine:
                 )
 
         try:
-            parsed = parse_nif(bytes(data))
+            parsed = parse_nif(
+                bytes(data), geometry_fields=geometry_fields, include_bounds=True
+            )
         except NifError as exc:
             raise EngineError(f"Cannot decode {norm}: {exc}") from exc
-        try:
-            conn.execute(
-                "INSERT OR REPLACE INTO nif_cache(key, payload, created_at) VALUES(?, ?, ?)",
-                (cache_key, json.dumps(parsed, ensure_ascii=False), time.time()),
-            )
-        except Exception:
-            pass
-        self._remember_nif(cache_key, parsed, source)
+        if not raw_mode:
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO nif_cache(key, payload, created_at) VALUES(?, ?, ?)",
+                    (cache_key, json.dumps(parsed, ensure_ascii=False), time.time()),
+                )
+            except Exception:
+                pass
+            self._remember_nif(cache_key, parsed, source)
         return parsed, source, norm, requested_path
 
     def _remember_nif(self, key: str, parsed: dict, source: dict) -> None:
@@ -1735,7 +1748,11 @@ class Engine:
                 "incompleteBlocks": summary["incompleteBlocks"],
                 "controllers": summary["controllers"],
                 "shaders": summary["shaders"],
+                "geometry": summary["geometry"],
             }
+            if summary.get("geometryTruncated"):
+                out["geometryTruncated"] = True
+                out["geometryTotal"] = summary.get("geometryTotal", len(summary["geometry"]))
             if requested_path is not None:
                 out["requestedPath"] = requested_path
             return out
@@ -1768,6 +1785,175 @@ class Engine:
             if requested_path is not None:
                 out["requestedPath"] = requested_path
             out.update(result)
+            return out
+
+    def nif_geometry(
+        self,
+        path: str,
+        shape: str | None = None,
+        block_index: int | None = None,
+        include: list[str] | None = None,
+        limit: int = 20,
+        max_vertices: int = 512,
+        max_triangles: int = 1024,
+        max_chars: int = MAX_FIELD_CHARS_DEFAULT,
+        archive: str | None = None,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            allowed = {
+                "positions",
+                "uvs",
+                "normals",
+                "tangents",
+                "colors",
+                "skin",
+                "triangles",
+            }
+            want: set[str] = set()
+            if include:
+                for entry in include:
+                    key = str(entry).strip().lower()
+                    if key in ("all", "*"):
+                        want.update(allowed)
+                    elif key in ("vertices", "positions"):
+                        want.add("positions")
+                    elif key in ("bones", "skinning", "skin", "skinweights"):
+                        want.add("skin")
+                    elif key in allowed:
+                        want.add(key)
+                    else:
+                        raise EngineError(
+                            f"Unknown include entry '{entry}'. Allowed: positions (or vertices), "
+                            "uvs, normals, tangents, colors, skin, triangles, or all."
+                        )
+            parsed, source, resolved_path, requested_path = self._load_nif(
+                path, archive, geometry_fields=frozenset(want) if want else None
+            )
+            parsed_blocks = parsed.get("parsed", [])
+            all_shapes = [
+                block
+                for block in parsed_blocks
+                if block["type"] in GEOMETRY_BLOCK_TYPES
+            ]
+            if not all_shapes:
+                raise EngineError(f"No decoded geometry blocks in {resolved_path}.")
+            if block_index is not None:
+                selected = [
+                    block
+                    for block in all_shapes
+                    if int(block["index"]) == int(block_index)
+                ]
+                if not selected:
+                    available = [int(block["index"]) for block in all_shapes]
+                    raise EngineError(
+                        f"Block index {block_index} is not a geometry block in "
+                        f"{resolved_path}. Geometry indexes: {available[:30]}."
+                    )
+            elif shape is not None and str(shape).strip():
+                term = str(shape).strip().lower()
+                selected = [
+                    block
+                    for block in all_shapes
+                    if term in str(block.get("data", {}).get("name", "")).lower()
+                ]
+                if not selected:
+                    names = [
+                        str(block.get("data", {}).get("name"))
+                        for block in all_shapes
+                        if block.get("data", {}).get("name")
+                    ]
+                    exc = EngineError(
+                        f"No geometry shape name contains '{shape}' in {resolved_path}."
+                    )
+                    exc.suggestions = names[:12]  # type: ignore[attr-defined]
+                    raise exc
+            else:
+                selected = all_shapes
+
+            matched = len(selected)
+            shape_cap = max(1, min(int(limit), 100))
+            vertex_cap = max(1, min(int(max_vertices), 50000))
+            triangle_cap = max(1, min(int(max_triangles), 100000))
+            budget = max(1000, min(int(max_chars), 60000))
+            by_index = {int(block["index"]): block for block in parsed_blocks}
+            vertex_keys = (
+                "positions",
+                "uvs",
+                "normals",
+                "tangents",
+                "colors",
+                "skinWeights",
+                "skinBones",
+            )
+            results: list[dict] = []
+            used = 0
+            truncated_shapes = matched > shape_cap
+            for block in selected:
+                if len(results) >= shape_cap:
+                    break
+                view = enrich_nif_block(parsed, block, by_index)
+                vertices_truncated = False
+                for key in vertex_keys:
+                    value = view.get(key)
+                    if isinstance(value, list) and len(value) > vertex_cap:
+                        view[key] = value[:vertex_cap]
+                        vertices_truncated = True
+                triangles_truncated = False
+                triangle_value = view.get("triangles")
+                if (
+                    isinstance(triangle_value, list)
+                    and len(triangle_value) > triangle_cap
+                ):
+                    view["triangles"] = triangle_value[:triangle_cap]
+                    triangles_truncated = True
+                if vertices_truncated:
+                    view["verticesTruncated"] = True
+                if triangles_truncated:
+                    view["trianglesTruncated"] = True
+                piece = len(json.dumps(view, ensure_ascii=False))
+                if piece > budget:
+                    for _ in range(24):
+                        changed = False
+                        for key in vertex_keys + ("triangles",):
+                            value = view.get(key)
+                            if isinstance(value, list) and len(value) > 1:
+                                half = max(1, len(value) // 2)
+                                view[key] = value[:half]
+                                if key == "triangles":
+                                    view["trianglesTruncated"] = True
+                                else:
+                                    view["verticesTruncated"] = True
+                                changed = True
+                        piece = len(json.dumps(view, ensure_ascii=False))
+                        if piece <= budget or not changed:
+                            break
+                if results and used + piece > budget:
+                    truncated_shapes = True
+                    break
+                if piece > budget:
+                    truncated_shapes = True
+                    break
+                results.append(view)
+                used += piece + 2
+
+            fmt = parsed.get("format", {})
+            out: dict[str, Any] = {
+                "ok": True,
+                "path": resolved_path,
+                "source": source,
+                "format": {
+                    "version": fmt.get("version"),
+                    "blocks": fmt.get("blockCount"),
+                    "roots": fmt.get("roots"),
+                },
+                "matchedShapes": matched,
+                "returnedShapes": len(results),
+                "truncatedShapes": truncated_shapes,
+                "geometry": results,
+            }
+            if requested_path is not None:
+                out["requestedPath"] = requested_path
             return out
 
     # --------------------------------------------------------------- scripts

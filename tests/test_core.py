@@ -318,10 +318,10 @@ def test_parse_nif_texture_transform_controller() -> None:
 
 def test_nif_query_reports_unparsed_and_missing_types() -> None:
     node = struct.pack("<iIi", -1, 0, -1)
-    data = _make_sse_nif(["BSTriShape"], [node], [0], ["SomeName"])
+    data = _make_sse_nif(["NiNode"], [node], [0], ["SomeName"])
     parsed = parse_nif(data)
 
-    unparsed = find_nif_blocks(parsed, block_type="BSTriShape")
+    unparsed = find_nif_blocks(parsed, block_type="NiNode")
     assert unparsed["matchedBlocks"] == 0
     assert unparsed["typeInFile"] == 1
     assert unparsed["indices"] == [0]
@@ -330,6 +330,188 @@ def test_nif_query_reports_unparsed_and_missing_types() -> None:
     missing = find_nif_blocks(parsed, block_type="NoSuchBlock")
     assert missing["typeInFile"] == 0
     assert "No block" in missing["hint"]
+
+
+def _shape_header(
+    name_index: int,
+    vertex_desc: int,
+    triangle_count: int,
+    vertex_count: int,
+    data_size: int,
+    shader: int = -1,
+    scale: float = 1.0,
+) -> bytes:
+    out = struct.pack("<iIi", name_index, 0, -1)  # name, no extra data, no controller
+    out += struct.pack("<I", 0xE)
+    out += struct.pack("<3f", 0.0, 0.0, 0.0)
+    out += struct.pack("<9f", 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    out += struct.pack("<f", scale)
+    out += struct.pack("<i", -1)  # collision
+    out += struct.pack("<4f", 0.0, 0.0, 0.0, 10.0)  # bounding sphere
+    out += struct.pack("<iii", -1, shader, -1)  # skin, shader, alpha
+    out += struct.pack("<QHHI", vertex_desc, triangle_count, vertex_count, data_size)
+    return out
+
+
+def _make_bstri_shape_nif() -> bytes:
+    positions = [(0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (0.0, 3.0, 4.0)]
+    triangles = [(0, 1, 2)]
+    vertices = b"".join(struct.pack("<4f", x, y, z, 0.0) for x, y, z in positions)
+    tri_bytes = b"".join(struct.pack("<3H", *tri) for tri in triangles)
+    data = vertices + tri_bytes
+    desc = (0x001 << 44) | 4  # vertex attribute only, stride = 16 bytes
+    payload = _shape_header(0, desc, len(triangles), len(positions), len(data))
+    payload += data + struct.pack("<I", 0)  # zero particle data size
+    return _make_sse_nif(["BSTriShape"], [payload], [0], ["TestShape"])
+
+
+def _make_dynamic_shape_nif() -> bytes:
+    positions = [(1.0, 2.0, 3.0), (3.0, 6.0, 9.0)]
+    desc = (0x45A << 44) | 6  # UVs, normals, tangents, skinned, full precision
+    payload = _shape_header(0, desc, 0, len(positions), 0)
+    payload += struct.pack("<I", 0)  # particle data size
+    payload += struct.pack("<I", len(positions) * 16)
+    payload += b"".join(struct.pack("<4f", x, y, z, 1.0) for x, y, z in positions)
+    return _make_sse_nif(["BSDynamicTriShape"], [payload], [0], ["FaceShape"])
+
+
+def test_parse_nif_bstri_shape_geometry_summary() -> None:
+    quick = parse_nif(_make_bstri_shape_nif())
+    assert "bounds" not in quick["parsed"][0]["data"]
+    parsed = parse_nif(_make_bstri_shape_nif(), include_bounds=True)
+    shapes = [block for block in parsed["parsed"] if block["type"] == "BSTriShape"]
+    assert len(shapes) == 1 and shapes[0]["complete"] is True
+    data = shapes[0]["data"]
+    assert data["name"] == "TestShape"
+    assert data["vertexCount"] == 3
+    assert data["triangleCount"] == 1
+    assert data["vertexSize"] == 16
+    assert data["vertexAttributes"] == ["Vertex"]
+    assert data["bounds"] == {
+        "min": [0.0, 0.0, 0.0],
+        "max": [2.0, 3.0, 4.0],
+        "size": [2.0, 3.0, 4.0],
+    }
+    assert "positions" not in data
+    assert "triangles" not in data
+
+    summary = summarize_nif(parsed)
+    item = summary["geometry"][0]
+    assert item["name"] == "TestShape"
+    assert item["vertexCount"] == 3
+    assert item["triangleCount"] == 1
+    assert item["bounds"]["size"] == [2.0, 3.0, 4.0]
+
+    geometry = find_nif_blocks(parsed, block_type="geometry")
+    assert geometry["matchedBlocks"] == 1
+    assert geometry["blocks"][0]["index"] == 0
+
+
+def test_parse_nif_bstri_shape_geometry_arrays() -> None:
+    parsed = parse_nif(
+        _make_bstri_shape_nif(),
+        geometry_fields={"positions", "triangles", "uvs"},
+        include_bounds=True,
+    )
+    data = parsed["parsed"][0]["data"]
+    assert data["positions"] == [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 3.0, 4.0]]
+    assert data["triangles"] == [[0, 1, 2]]
+    assert "uvs" not in data  # the synthetic vertex layout has no UV attribute
+
+
+def test_parse_nif_dynamic_tri_shape_bounds_from_dynamic_vertices() -> None:
+    quick = parse_nif(_make_dynamic_shape_nif())
+    assert "bounds" not in quick["parsed"][0]["data"]
+    parsed = parse_nif(_make_dynamic_shape_nif(), include_bounds=True)
+    block = parsed["parsed"][0]
+    assert block["type"] == "BSDynamicTriShape"
+    assert block["complete"] is True
+    data = block["data"]
+    assert data["dataSize"] == 0
+    assert data["dynamicDataSize"] == 32
+    assert data["dynamicVertexCount"] == 2
+    assert data["bounds"] == {
+        "min": [1.0, 2.0, 3.0],
+        "max": [3.0, 6.0, 9.0],
+        "size": [2.0, 4.0, 6.0],
+    }
+    raw = parse_nif(_make_dynamic_shape_nif(), geometry_fields={"positions"})
+    assert raw["parsed"][0]["data"]["positions"] == [[1.0, 2.0, 3.0], [3.0, 6.0, 9.0]]
+
+
+def _make_legacy_tri_shape_nif() -> bytes:
+    positions = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 2.0, 0.0)]
+    shape = struct.pack("<iIi", 0, 0, -1)  # name, extra data count, controller
+    shape += struct.pack("<I", 0xE)
+    shape += struct.pack("<3f", 0.0, 0.0, 0.0)
+    shape += struct.pack("<9f", 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    shape += struct.pack("<f", 1.0) + struct.pack("<i", -1)
+    shape += struct.pack("<ii", 1, -1)  # data ref 1, skin -1
+    shape += struct.pack("<I", 0)  # zero materials
+    shape += struct.pack("<i", 0) + bytes([0])  # active material, needs update
+    shape += struct.pack("<ii", -1, -1)  # shader, alpha
+
+    data = struct.pack("<IHBB", 0, 3, 0, 0) + bytes([1])
+    data += b"".join(struct.pack("<3f", *position) for position in positions)
+    data += struct.pack("<HI", 0x1, 0)  # BS data flags (UV), material CRC
+    data += bytes([0])  # no normals
+    data += struct.pack("<4f", 0.5, 1.0, 0.0, 2.0)  # bounding sphere
+    data += bytes([0])  # no colors
+    data += b"".join(struct.pack("<2f", 0.0, 1.0) for _ in positions)  # UVs
+    data += struct.pack("<HiHIB", 0, -1, 1, 3, 1)  # consistency, extra, tris, points, has tris
+    data += struct.pack("<3H", 0, 1, 2)
+    data += struct.pack("<H", 0)  # match groups
+    return _make_sse_nif(
+        ["NiTriShape", "NiTriShapeData"], [shape, data], [0, 1], ["LegacyShape"]
+    )
+
+
+def test_parse_nif_legacy_ni_tri_shape_geometry() -> None:
+    parsed = parse_nif(_make_legacy_tri_shape_nif(), include_bounds=True)
+    shape_block = parsed["parsed"][0]
+    data_block = parsed["parsed"][1]
+    assert shape_block["type"] == "NiTriShape" and shape_block["complete"] is True
+    assert data_block["type"] == "NiTriShapeData" and data_block["complete"] is True
+    assert data_block["data"]["vertexCount"] == 3
+    assert data_block["data"]["triangleCount"] == 1
+    assert data_block["data"]["vertexAttributes"] == ["Vertex", "UVs"]
+
+    geometry = find_nif_blocks(parsed, block_type="geometry")
+    assert geometry["matchedBlocks"] == 1
+    view = geometry["blocks"][0]
+    assert view["name"] == "LegacyShape"
+    assert view["geometryData"] == {"index": 1, "type": "NiTriShapeData"}
+    assert view["bounds"] == {
+        "min": [0.0, 0.0, 0.0],
+        "max": [1.0, 2.0, 0.0],
+        "size": [1.0, 2.0, 0.0],
+    }
+
+    raw = parse_nif(
+        _make_legacy_tri_shape_nif(),
+        geometry_fields={"positions", "uvs", "triangles"},
+        include_bounds=True,
+    )
+    view = find_nif_blocks(raw, block_type="NiTriShape")["blocks"][0]
+    assert view["positions"] == [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]]
+    assert view["uvs"][0] == [0.0, 1.0]
+    assert view["triangles"] == [[0, 1, 2]]
+
+
+def test_parse_nif_geometry_rejects_bad_triangle_index() -> None:
+    vertices = b"".join(
+        struct.pack("<4f", float(i), 0.0, 0.0, 0.0) for i in range(3)
+    )
+    triangles = struct.pack("<3H", 0, 1, 5)
+    data = vertices + triangles
+    desc = (0x001 << 44) | 4
+    payload = _shape_header(0, desc, 1, 3, len(data))
+    payload += data + struct.pack("<I", 0)
+    nif = _make_sse_nif(["BSTriShape"], [payload], [0], ["BadShape"])
+    parsed = parse_nif(nif, include_bounds=True)
+    block = parsed["parsed"][0]
+    assert block["complete"] is False
+    assert "triangle index" in block["error"]
 
 
 def test_parse_nif_rejects_non_nif_data() -> None:

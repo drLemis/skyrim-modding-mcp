@@ -44,8 +44,10 @@ NIF notes:
 - Pass the model path from skyrim_resolve or skyrim_fields, for example "Effects\\FXNecroTendrilRing.nif". The server adds the meshes/ prefix when that path is not found. Loose files win over archive entries unless archive names one.
 - A reply path is the resolved asset path. requestedPath appears when the server used the meshes/ alias.
 - In vanilla meshes, UV scroll usually lives in BSEffectShaderPropertyFloatController or BSLightingShaderPropertyFloatController with controlledVariable "U Offset", "V Offset", "U Scale", or "V Scale". Each controller block carries animation keys with time and value.
-- block_type accepts an exact block type, "controllers", "shaders", or null for all decoded blocks.
-- Parsed NIF results are cached in SQLite. A repeat call does not extract or parse the mesh again.
+- block_type accepts an exact block type, "controllers", "shaders", "geometry" (or "shapes"), or null for all decoded blocks.
+- Geometry blocks decode BSTriShape, BSDynamicTriShape, and BSSubIndexTriShape: vertex and triangle counts, shape-local bounds, bounding sphere, vertex layout, shader material and shadow flags, skin and alpha refs. skyrim_nif_summary lists per-shape summaries in geometry.
+- skyrim_nif_geometry returns raw arrays only when include names them: positions, uvs, normals, tangents, colors, skin, triangles, or all. Raw arrays are bounded by max_vertices, max_triangles, and max_chars.
+- Parsed NIF results are cached in SQLite. A repeat call does not extract or parse the mesh again. Geometry array requests parse from the file and are not cached.
 
 FormID notes:
 - A load-order FormID starts with a byte for the plugin slot, for example 0x000EBEBF is slot 0.
@@ -265,12 +267,13 @@ def skyrim_nif_summary(
     path: str,
     archive: str | None = None,
 ) -> dict[str, Any]:
-    """Summarize one .nif mesh: format, block type counts, animation controllers, and shader materials.
+    """Summarize one .nif mesh: format, block type counts, animation controllers, shader materials, and geometry shapes.
 
     path is a Data-relative asset path or a model path relative to meshes/ such as "Effects\\FXNecroTendrilRing.nif". The server retries with meshes/ prepended when the path is not found.
     Loose files win over archive entries unless archive names one archive.
     Controllers list target block, controlled variable or operation, and key hints.
     Shaders list UV scale, UV offset, and textures.
+    geometry lists each BSTriShape family block with name, vertex and triangle counts, bounds (min, max, size), and a compact shader summary with castShadows and first texture. More than 64 shapes sets geometryTruncated and geometryTotal.
     path in the reply is the resolved asset path. requestedPath appears when the meshes/ alias was used.
     """
     return _call(ctx, lambda engine: engine.nif_summary(path, archive=archive))
@@ -288,8 +291,9 @@ def skyrim_nif_query(
     """Return decoded blocks from one .nif mesh with references resolved and animation keys inlined.
 
     path accepts a Data-relative asset path or a model path relative to meshes/. The server retries with meshes/ prepended when the path is not found. path in the reply is the resolved asset path, and requestedPath appears when the alias was used.
-    block_type is an exact block type such as "BSLightingShaderProperty", "BSEffectShaderProperty", "BSEffectShaderPropertyFloatController", or "BSWaterShaderProperty". Use "controllers" for all animation controllers, "shaders" for all shader property blocks, or omit it for every decoded block.
+    block_type is an exact block type such as "BSLightingShaderProperty", "BSEffectShaderProperty", "BSEffectShaderPropertyFloatController", "BSWaterShaderProperty", "BSTriShape", or "BSDynamicTriShape". Use "controllers" for all animation controllers, "shaders" for all shader property blocks, "geometry" (or "shapes") for all geometry blocks, or omit it for every decoded block.
     Each controller block embeds animation.keys with time and value pairs. Rate per second is the value change divided by the time change.
+    Each geometry block includes counts, shape-local bounds, bounding sphere, vertex layout, and resolved shader info with castShadows, textures, and UV scale. Use skyrim_nif_geometry to request raw vertices or triangles.
     Use "controllers" first when you need UV scroll speed or another animated shader value.
     """
     return _call(
@@ -298,6 +302,44 @@ def skyrim_nif_query(
             path,
             block_type=block_type,
             limit=limit,
+            max_chars=max_chars,
+            archive=archive,
+        ),
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
+def skyrim_nif_geometry(
+    ctx: Context[AppContext],
+    path: str,
+    shape: str | None = None,
+    block_index: int | None = None,
+    include: list[str] | None = None,
+    limit: int = 20,
+    max_vertices: int = 512,
+    max_triangles: int = 1024,
+    max_chars: int = 16000,
+    archive: str | None = None,
+) -> dict[str, Any]:
+    """Return geometry summaries or bounded raw mesh arrays for shapes in one .nif file.
+
+    path accepts a Data-relative asset path or a model path relative to meshes/. Loose files win unless archive names one archive.
+    shape filters shape names by case-insensitive substring. block_index selects one geometry block by its block index from skyrim_nif_summary geometry entries.
+    include lists raw arrays to return: positions (or vertices), uvs, normals, tangents, colors, skin (adds skinWeights and skinBones), triangles, or all. Omit include for summary fields only.
+    Summary fields include type, name, vertexCount, triangleCount, dataSize, dynamicDataSize, dynamicVertexCount, bounds (min, max, size in shape-local NIF units), boundingSphere, vertexSize, vertexAttributes, flags, and resolved shader, skin, and alphaProperty references.
+    Raw positions come from BSTriShape vertex data, or from BSDynamicTriShape dynamic vertices when dataSize is 0 (FaceGen). Vertex arrays exist only when dataSize is greater than 0. FaceGen UV, normal, and skin data lives in NiSkinPartition and is not decoded here.
+    Raw arrays stop at max_vertices and max_triangles with verticesTruncated or trianglesTruncated flags. Results also stop at limit shapes and max_chars and set truncatedShapes when shapes are omitted.
+    """
+    return _call(
+        ctx,
+        lambda engine: engine.nif_geometry(
+            path,
+            shape=shape,
+            block_index=block_index,
+            include=include,
+            limit=limit,
+            max_vertices=max_vertices,
+            max_triangles=max_triangles,
             max_chars=max_chars,
             archive=archive,
         ),

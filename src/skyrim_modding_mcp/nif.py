@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import math
 import struct
+import sys
+from array import array
 from collections import Counter
 from typing import Any
 
@@ -309,6 +311,9 @@ class _Reader:
 
     def u32(self) -> int:
         return self._unpack("<I", 4)
+
+    def u64(self) -> int:
+        return self._unpack("<Q", 8)
 
     def i32(self) -> int:
         return self._unpack("<i", 4)
@@ -621,6 +626,627 @@ def _parse_shader_texture_set(r: _Reader, strings: list[str]) -> dict:
     return {"textures": [r.sized_string() for _ in range(count)]}
 
 
+# ---------------------------------------------------------------------------
+# Geometry blocks (BSTriShape family)
+# ---------------------------------------------------------------------------
+
+VERTEX_ATTRIBUTE_NAMES = {
+    0: "Vertex",
+    1: "UVs",
+    2: "UVs_2",
+    3: "Normals",
+    4: "Tangents",
+    5: "Vertex_Colors",
+    6: "Skinned",
+    7: "Land_Data",
+    8: "Eye_Data",
+    9: "Instance",
+    10: "Full_Precision",
+}
+
+GEOMETRY_BLOCK_TYPES = frozenset(
+    {
+        "BSTriShape",
+        "BSDynamicTriShape",
+        "BSSubIndexTriShape",
+        "NiTriShape",
+        "BSLODTriShape",
+    }
+)
+
+GEOMETRY_ARRAY_KEYS = (
+    "positions",
+    "uvs",
+    "normals",
+    "tangents",
+    "colors",
+    "skinWeights",
+    "skinBones",
+    "triangles",
+)
+
+
+def _attr_names(attrs: int) -> list[str]:
+    return [
+        name
+        for bit, name in sorted(VERTEX_ATTRIBUTE_NAMES.items())
+        if attrs & (1 << bit)
+    ]
+
+
+def _finite_float(value: float, label: str) -> float:
+    if math.isnan(value) or math.isinf(value):
+        raise NifError(f"non-finite {label} in geometry data")
+    return round(value, 6)
+
+
+def _norm_signed(byte: int) -> float:
+    return round((byte / 255.0) * 2.0 - 1.0, 6)
+
+
+def _vertex_layout(attrs: int) -> tuple[dict[str, int], int]:
+    layout: dict[str, int] = {}
+    offset = 0
+    if attrs & 0x001:
+        layout["position"] = offset
+        offset += 16
+    if attrs & 0x002:
+        layout["uv"] = offset
+        offset += 4
+    if attrs & 0x004:
+        layout["uv2"] = offset
+        offset += 4
+    if attrs & 0x008:
+        layout["normal"] = offset
+        offset += 4
+    if attrs & 0x010:
+        if not attrs & 0x008:
+            raise NifError("vertex attributes set Tangents without Normals")
+        layout["tangent"] = offset
+        offset += 4
+    if attrs & 0x020:
+        layout["color"] = offset
+        offset += 4
+    if attrs & 0x040:
+        layout["skin"] = offset
+        offset += 12
+    if attrs & 0x080:
+        raise NifError("vertex attribute Land_Data is not supported")
+    if attrs & 0x100:
+        layout["eye"] = offset
+        offset += 4
+    if attrs & 0x200:
+        raise NifError("vertex attribute Instance is not supported")
+    return layout, offset
+
+
+def _read_geometry_data(
+    raw_data: bytes,
+    vertex_count: int,
+    stride: int,
+    layout: dict[str, int],
+    triangles: int,
+    want: frozenset[str],
+) -> dict:
+    result: dict[str, Any] = {}
+    positions = [] if "positions" in want and "position" in layout else None
+    uvs = [] if "uvs" in want and "uv" in layout else None
+    normals = [] if "normals" in want and "normal" in layout else None
+    tangents = [] if "tangents" in want and "tangent" in layout else None
+    colors = [] if "colors" in want and "color" in layout else None
+    skin_weights = [] if "skin" in want and "skin" in layout else None
+    skin_bones = [] if "skin" in want and "skin" in layout else None
+
+    has_bounds = vertex_count > 0 and "position" in layout
+    bounds_min = [math.inf, math.inf, math.inf]
+    bounds_max = [-math.inf, -math.inf, -math.inf]
+    for index in range(vertex_count):
+        base = index * stride
+        if "position" in layout:
+            x, y, z = struct.unpack_from("<3f", raw_data, base + layout["position"])
+            x = _finite_float(x, "vertex x")
+            y = _finite_float(y, "vertex y")
+            z = _finite_float(z, "vertex z")
+            if has_bounds:
+                if x < bounds_min[0]:
+                    bounds_min[0] = x
+                if y < bounds_min[1]:
+                    bounds_min[1] = y
+                if z < bounds_min[2]:
+                    bounds_min[2] = z
+                if x > bounds_max[0]:
+                    bounds_max[0] = x
+                if y > bounds_max[1]:
+                    bounds_max[1] = y
+                if z > bounds_max[2]:
+                    bounds_max[2] = z
+            if positions is not None:
+                positions.append([x, y, z])
+        if uvs is not None:
+            u, v = struct.unpack_from("<2e", raw_data, base + layout["uv"])
+            uvs.append([_finite_float(u, "uv u"), _finite_float(v, "uv v")])
+        if normals is not None:
+            off = base + layout["normal"]
+            normals.append(
+                [
+                    _norm_signed(raw_data[off]),
+                    _norm_signed(raw_data[off + 1]),
+                    _norm_signed(raw_data[off + 2]),
+                ]
+            )
+        if tangents is not None:
+            off = base + layout["tangent"]
+            tangents.append(
+                [
+                    _norm_signed(raw_data[off]),
+                    _norm_signed(raw_data[off + 1]),
+                    _norm_signed(raw_data[off + 2]),
+                ]
+            )
+        if colors is not None:
+            off = base + layout["color"]
+            colors.append(
+                [
+                    round(raw_data[off] / 255.0, 6),
+                    round(raw_data[off + 1] / 255.0, 6),
+                    round(raw_data[off + 2] / 255.0, 6),
+                    round(raw_data[off + 3] / 255.0, 6),
+                ]
+            )
+        if skin_weights is not None:
+            off = base + layout["skin"]
+            w0, w1, w2, w3 = struct.unpack_from("<4e", raw_data, off)
+            skin_weights.append(
+                [
+                    _finite_float(w0, "bone weight"),
+                    _finite_float(w1, "bone weight"),
+                    _finite_float(w2, "bone weight"),
+                    _finite_float(w3, "bone weight"),
+                ]
+            )
+            skin_bones.append(
+                [
+                    raw_data[off + 8],
+                    raw_data[off + 9],
+                    raw_data[off + 10],
+                    raw_data[off + 11],
+                ]
+            )
+    if positions is not None:
+        result["positions"] = positions
+    if uvs is not None:
+        result["uvs"] = uvs
+    if normals is not None:
+        result["normals"] = normals
+    if tangents is not None:
+        result["tangents"] = tangents
+    if colors is not None:
+        result["colors"] = colors
+    if skin_weights is not None:
+        result["skinWeights"] = skin_weights
+        result["skinBones"] = skin_bones
+    if has_bounds:
+        result["bounds"] = {
+            "min": [round(value, 6) for value in bounds_min],
+            "max": [round(value, 6) for value in bounds_max],
+            "size": [
+                round(bounds_max[i] - bounds_min[i], 6) for i in range(3)
+            ],
+        }
+    if triangles:
+        start = stride * vertex_count
+        tri_bytes = raw_data[start : start + triangles * 6]
+        indices = array("H")
+        indices.frombytes(tri_bytes)
+        if sys.byteorder != "little":
+            indices.byteswap()
+        if vertex_count <= 0 or max(indices) >= vertex_count:
+            raise NifError("triangle index is out of range")
+        if "triangles" in want:
+            result["triangles"] = [
+                [indices[i], indices[i + 1], indices[i + 2]]
+                for i in range(0, len(indices), 3)
+            ]
+    return result
+
+
+def _parse_ni_av_object(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = _parse_ni_object_net(r, strings)
+    flags = r.u32()
+    d["flags"] = flags
+    translation = _vec3(r)
+    rotation = [r.f32() for _ in range(9)]
+    scale = r.f32()
+    collision = r.ref()
+    if any(value != 0 for value in translation):
+        d["translation"] = translation
+    if rotation != [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]:
+        d["rotation"] = rotation
+    if scale != 1.0:
+        d["scale"] = scale
+    if collision is not None:
+        d["collision"] = collision
+    return d
+
+
+def _parse_tri_shape_base(
+    r: _Reader,
+    strings: list[str],
+    want: frozenset[str],
+    scan_data: bool,
+) -> dict:
+    d: dict[str, Any] = _parse_ni_av_object(r, strings)
+    sphere_center = _vec3(r)
+    sphere_radius = r.f32()
+    d["boundingSphere"] = {"center": sphere_center, "radius": sphere_radius}
+    skin = r.ref()
+    shader = r.ref()
+    alpha = r.ref()
+    if skin is not None:
+        d["skin"] = skin
+    if shader is not None:
+        d["shader"] = shader
+    if alpha is not None:
+        d["alphaProperty"] = alpha
+    vertex_desc = r.u64()
+    triangles = r.u16()
+    vertices = r.u16()
+    data_size = r.u32()
+    stride = (vertex_desc & 0xF) * 4
+    attrs = (vertex_desc >> 44) & 0xFFF
+    d["vertexDesc"] = f"0x{vertex_desc:016X}"
+    d["vertexSize"] = stride
+    d["vertexAttributes"] = _attr_names(attrs)
+    d["triangleCount"] = triangles
+    d["vertexCount"] = vertices
+    d["dataSize"] = data_size
+    if data_size > 0:
+        layout, layout_size = _vertex_layout(attrs)
+        if stride <= 0:
+            raise NifError("vertex data size field is zero")
+        if layout_size != stride:
+            raise NifError(
+                f"vertex layout needs {layout_size} bytes but stride is {stride} "
+                f"(attributes 0x{attrs:X})"
+            )
+        expected = stride * vertices + 6 * triangles
+        actual_size = data_size
+        if data_size != expected:
+            # Some community-edited NIFs keep a stale or garbage data size
+            # word. Trust the descriptor-derived size when the block has room.
+            if expected > 0 and expected <= r.remaining():
+                actual_size = expected
+            else:
+                raise NifError(
+                    f"data size {data_size} does not match stride * vertices + "
+                    f"6 * triangles ({expected})"
+                )
+        raw_data = r.take(actual_size)
+        if scan_data:
+            d.update(
+                _read_geometry_data(
+                    raw_data, vertices, stride, layout, triangles, want
+                )
+            )
+    # Skyrim SE stores a particle data size word after the triangles. Stream 83
+    # files may end after the triangles instead, so only read it when present.
+    if r.remaining() >= 4:
+        particle_size = r.u32()
+        if particle_size:
+            # The size word counts 6 bytes per vertex plus 3 bytes per triangle.
+            # The stored particle block is twice that size: vertices, normals,
+            # then triangle indices.
+            particle_bytes = particle_size * 2
+            if particle_bytes > r.remaining():
+                raise NifError(
+                    f"particle data size {particle_size} exceeds the remaining "
+                    f"{r.remaining()} bytes"
+                )
+            d["particleDataSize"] = particle_size
+            r.take(particle_bytes)
+    return d
+
+
+def _parse_bstri_shape(
+    r: _Reader, strings: list[str], want: frozenset[str], scan_data: bool
+) -> dict:
+    return _parse_tri_shape_base(r, strings, want, scan_data)
+
+
+def _parse_dynamic_tri_shape(
+    r: _Reader, strings: list[str], want: frozenset[str], scan_data: bool
+) -> dict:
+    d = _parse_tri_shape_base(r, strings, want, scan_data)
+    dynamic_size = r.u32()
+    if dynamic_size % 16 != 0:
+        raise NifError(f"dynamic data size {dynamic_size} is not a multiple of 16")
+    dynamic_count = dynamic_size // 16
+    if dynamic_count > 5_000_000:
+        raise NifError(f"dynamic vertex count {dynamic_count} is unreasonable")
+    vertex_count = int(d.get("vertexCount", 0))
+    if dynamic_size and vertex_count and dynamic_count != vertex_count:
+        raise NifError(
+            f"dynamic vertex count {dynamic_count} does not match vertex count {vertex_count}"
+        )
+    d["dynamicDataSize"] = dynamic_size
+    if dynamic_size and not scan_data:
+        r.take(dynamic_size)
+        if dynamic_count:
+            d["dynamicVertexCount"] = dynamic_count
+        return d
+    if dynamic_size:
+        raw = r.take(dynamic_size)
+        positions = [] if "positions" in want and "positions" not in d else None
+        bounds_min = [math.inf, math.inf, math.inf]
+        bounds_max = [-math.inf, -math.inf, -math.inf]
+        for index in range(dynamic_count):
+            x, y, z, w = struct.unpack_from("<4f", raw, index * 16)
+            x = _finite_float(x, "dynamic vertex x")
+            y = _finite_float(y, "dynamic vertex y")
+            z = _finite_float(z, "dynamic vertex z")
+            _finite_float(w, "dynamic vertex w")
+            if x < bounds_min[0]:
+                bounds_min[0] = x
+            if y < bounds_min[1]:
+                bounds_min[1] = y
+            if z < bounds_min[2]:
+                bounds_min[2] = z
+            if x > bounds_max[0]:
+                bounds_max[0] = x
+            if y > bounds_max[1]:
+                bounds_max[1] = y
+            if z > bounds_max[2]:
+                bounds_max[2] = z
+            if positions is not None:
+                positions.append([x, y, z])
+        if positions is not None:
+            d["positions"] = positions
+        if dynamic_count:
+            d["dynamicVertexCount"] = dynamic_count
+        if "bounds" not in d and dynamic_count:
+            d["bounds"] = {
+                "min": [round(value, 6) for value in bounds_min],
+                "max": [round(value, 6) for value in bounds_max],
+                "size": [
+                    round(bounds_max[i] - bounds_min[i], 6) for i in range(3)
+                ],
+            }
+    return d
+
+
+def _parse_subindex_tri_shape(
+    r: _Reader, strings: list[str], want: frozenset[str], scan_data: bool
+) -> dict:
+    d = _parse_tri_shape_base(r, strings, want, scan_data)
+    num_segments = r.u32()
+    if num_segments > 100_000:
+        raise NifError(f"segment count {num_segments} is unreasonable")
+    d["numSegments"] = num_segments
+    segments: list[dict] = []
+    for _ in range(num_segments):
+        flags = r.u8()
+        start_index = r.u32()
+        num_primitives = r.u32()
+        if len(segments) < 512:
+            segments.append(
+                {
+                    "flags": flags,
+                    "startIndex": start_index,
+                    "numPrimitives": num_primitives,
+                }
+            )
+    if segments:
+        d["segments"] = segments
+    if num_segments > 512:
+        d["segmentsTruncated"] = True
+    return d
+
+
+def _parse_ni_tri_shape(
+    r: _Reader,
+    strings: list[str],
+    want: frozenset[str],
+    scan_data: bool,
+    is_lod: bool = False,
+) -> dict:
+    d: dict[str, Any] = _parse_ni_av_object(r, strings)
+    geometry_data = r.ref()
+    if geometry_data is not None:
+        d["geometryData"] = geometry_data
+    skin = r.ref()
+    if skin is not None:
+        d["skin"] = skin
+    num_materials = r.u32()
+    if num_materials > 1024:
+        raise NifError(f"material count {num_materials} is unreasonable")
+    materials = []
+    for _ in range(num_materials):
+        material_name = _string_at(strings, r.ref())
+        material_extra = r.i32()
+        if len(materials) < 64:
+            materials.append({"name": material_name, "extra": material_extra})
+    if materials:
+        d["materials"] = materials
+    active_material = r.i32()
+    r.bool_()  # material needs update
+    if active_material not in (0, -1) and num_materials:
+        d["activeMaterial"] = active_material
+    shader = r.ref()
+    alpha = r.ref()
+    if shader is not None:
+        d["shader"] = shader
+    if alpha is not None:
+        d["alphaProperty"] = alpha
+    if is_lod:
+        d["lodSizes"] = [r.u32(), r.u32(), r.u32()]
+    return d
+
+
+def _parse_ni_tri_shape_data(
+    r: _Reader, strings: list[str], want: frozenset[str], scan_data: bool
+) -> dict:
+    d: dict[str, Any] = {}
+    group_id = r.u32()
+    vertex_count = r.u16()
+    keep_flags = r.u8()
+    compress_flags = r.u8()
+    has_vertices = r.bool_()
+    d["vertexCount"] = vertex_count
+    positions = [] if "positions" in want else None
+    bounds_min = [math.inf, math.inf, math.inf]
+    bounds_max = [-math.inf, -math.inf, -math.inf]
+    has_bounds = False
+    if has_vertices:
+        size = vertex_count * 12
+        if size > r.remaining():
+            raise NifError("vertex array exceeds the NiTriShapeData block")
+        vertex_bytes = r.take(size)
+        if scan_data:
+            has_bounds = True
+            for index in range(vertex_count):
+                x, y, z = struct.unpack_from("<3f", vertex_bytes, index * 12)
+                x = _finite_float(x, "vertex x")
+                y = _finite_float(y, "vertex y")
+                z = _finite_float(z, "vertex z")
+                if x < bounds_min[0]:
+                    bounds_min[0] = x
+                if y < bounds_min[1]:
+                    bounds_min[1] = y
+                if z < bounds_min[2]:
+                    bounds_min[2] = z
+                if x > bounds_max[0]:
+                    bounds_max[0] = x
+                if y > bounds_max[1]:
+                    bounds_max[1] = y
+                if z > bounds_max[2]:
+                    bounds_max[2] = z
+                if positions is not None:
+                    positions.append([x, y, z])
+    if positions is not None:
+        d["positions"] = positions
+    data_flags = r.u16()
+    r.u32()  # material CRC
+    d["geometryDataFlags"] = f"0x{data_flags:04X}"
+    has_normals = r.bool_()
+    if has_normals:
+        size = vertex_count * 12
+        if size > r.remaining():
+            raise NifError("normal array exceeds the NiTriShapeData block")
+        normal_bytes = r.take(size)
+        if scan_data and "normals" in want:
+            normals = []
+            for index in range(vertex_count):
+                x, y, z = struct.unpack_from("<3f", normal_bytes, index * 12)
+                normals.append(
+                    [
+                        _finite_float(x, "normal x"),
+                        _finite_float(y, "normal y"),
+                        _finite_float(z, "normal z"),
+                    ]
+                )
+            d["normals"] = normals
+    tangents_present = has_normals and bool(data_flags & 0x1000)
+    if tangents_present:
+        size = vertex_count * 12
+        if size * 2 > r.remaining():
+            raise NifError("tangent arrays exceed the NiTriShapeData block")
+        tangent_bytes = r.take(size)
+        r.take(size)  # bitangents
+        if scan_data and "tangents" in want:
+            tangents = []
+            for index in range(vertex_count):
+                x, y, z = struct.unpack_from("<3f", tangent_bytes, index * 12)
+                tangents.append(
+                    [
+                        _finite_float(x, "tangent x"),
+                        _finite_float(y, "tangent y"),
+                        _finite_float(z, "tangent z"),
+                    ]
+                )
+            d["tangents"] = tangents
+    sphere_center = _vec3(r)
+    sphere_radius = r.f32()
+    d["boundingSphere"] = {"center": sphere_center, "radius": sphere_radius}
+    has_colors = r.bool_()
+    if has_colors:
+        size = vertex_count * 16
+        if size > r.remaining():
+            raise NifError("color array exceeds the NiTriShapeData block")
+        color_bytes = r.take(size)
+        if scan_data and "colors" in want:
+            colors = []
+            for index in range(vertex_count):
+                values = struct.unpack_from("<4f", color_bytes, index * 16)
+                colors.append(
+                    [_finite_float(value, "vertex color") for value in values]
+                )
+            d["colors"] = colors
+    uv_count = 1 if (data_flags & 1) else 0
+    if uv_count:
+        size = vertex_count * 8
+        if size > r.remaining():
+            raise NifError("UV array exceeds the NiTriShapeData block")
+        uv_bytes = r.take(size)
+        if scan_data and "uvs" in want:
+            uvs = []
+            for index in range(vertex_count):
+                u, v = struct.unpack_from("<2f", uv_bytes, index * 8)
+                uvs.append([_finite_float(u, "uv u"), _finite_float(v, "uv v")])
+            d["uvs"] = uvs
+    r.u16()  # consistency flags
+    r.ref()  # additional data
+    triangle_count = r.u16()
+    d["triangleCount"] = triangle_count
+    r.u32()  # triangle point count
+    has_triangles = r.bool_()
+    if has_triangles:
+        size = triangle_count * 6
+        if size > r.remaining():
+            raise NifError("triangle array exceeds the NiTriShapeData block")
+        triangle_bytes = r.take(size)
+        if scan_data:
+            indices = array("H")
+            indices.frombytes(triangle_bytes)
+            if sys.byteorder != "little":
+                indices.byteswap()
+            if vertex_count <= 0 or max(indices) >= vertex_count:
+                raise NifError("triangle index is out of range")
+            if "triangles" in want:
+                d["triangles"] = [
+                    [indices[index], indices[index + 1], indices[index + 2]]
+                    for index in range(0, len(indices), 3)
+                ]
+    match_group_count = r.u16()
+    if match_group_count > 100_000:
+        raise NifError(f"match group count {match_group_count} is unreasonable")
+    for _ in range(match_group_count):
+        count = r.u16()
+        if count * 2 > r.remaining():
+            raise NifError("match group exceeds the NiTriShapeData block")
+        r.take(count * 2)
+    attributes = []
+    if has_vertices:
+        attributes.append("Vertex")
+    if uv_count:
+        attributes.append("UVs")
+    if has_normals:
+        attributes.append("Normals")
+    if tangents_present:
+        attributes.append("Tangents")
+    if has_colors:
+        attributes.append("Vertex_Colors")
+    d["vertexAttributes"] = attributes
+    if has_bounds:
+        d["bounds"] = {
+            "min": [round(value, 6) for value in bounds_min],
+            "max": [round(value, 6) for value in bounds_max],
+            "size": [
+                round(bounds_max[i] - bounds_min[i], 6) for i in range(3)
+            ],
+        }
+    return d
+
+
 PARSERS: dict[str, Any] = {
     "NiTextureTransformController": _parse_texture_transform_controller,
     "BSEffectShaderPropertyFloatController": _parse_effect_float_controller,
@@ -682,8 +1308,21 @@ def _generic_name(block_type: str, block: bytes, strings: list[str]) -> str | No
     return name or None
 
 
-def parse_nif(data: bytes) -> dict:
-    """Parse a Skyrim SE NIF into a compact JSON-ready dictionary."""
+def parse_nif(
+    data: bytes,
+    geometry_fields: frozenset[str] | set[str] | None = None,
+    include_bounds: bool = False,
+) -> dict:
+    """Parse a Skyrim SE NIF into a compact JSON-ready dictionary.
+
+    Geometry blocks always record counts, vertex layout, flags, sphere, and
+    material refs. Pass include_bounds=True to walk vertices and validate
+    triangles, which adds computed bounds. Pass geometry_fields with any of
+    positions, uvs, normals, tangents, colors, skin, and triangles to include
+    raw per-vertex or index arrays for geometry blocks.
+    """
+    want = frozenset(geometry_fields or ())
+    scan_data = bool(include_bounds or want)
     if len(data) < 32:
         raise NifError("Data is too small to be a NIF file.")
     header_line, pos = _read_header_line(data)
@@ -752,11 +1391,26 @@ def parse_nif(data: bytes) -> dict:
         if name:
             names[str(block_index)] = name
         parser = PARSERS.get(block_type)
-        if parser is None:
+        is_geometry = block_type in GEOMETRY_BLOCK_TYPES
+        if parser is None and not is_geometry and block_type != "NiTriShapeData":
             continue
         try:
             reader = _Reader(block_bytes)
-            fields = parser(reader, strings)
+            if block_type == "BSDynamicTriShape":
+                fields = _parse_dynamic_tri_shape(reader, strings, want, scan_data)
+            elif block_type == "BSSubIndexTriShape":
+                fields = _parse_subindex_tri_shape(reader, strings, want, scan_data)
+            elif block_type == "BSTriShape":
+                fields = _parse_bstri_shape(reader, strings, want, scan_data)
+            elif block_type == "NiTriShape":
+                fields = _parse_ni_tri_shape(reader, strings, want, scan_data, False)
+            elif block_type == "BSLODTriShape":
+                fields = _parse_ni_tri_shape(reader, strings, want, scan_data, True)
+            elif block_type == "NiTriShapeData":
+                fields = _parse_ni_tri_shape_data(reader, strings, want, scan_data)
+            else:
+                assert parser is not None
+                fields = parser(reader, strings)
             entry: dict[str, Any] = {
                 "index": block_index,
                 "type": block_type,
@@ -874,6 +1528,35 @@ def _resolve_float_animation(
     return info
 
 
+def _shader_ref_info(
+    parsed: dict, by_index: dict[int, dict], index: int | None
+) -> dict | None:
+    info = _ref_info(parsed, index)
+    if info is None:
+        return None
+    block = by_index.get(index)
+    if block is None or block["type"] not in SHADER_PROPERTY_TYPES:
+        return info
+    data = block.get("data", {})
+    if "shaderFlags1" in data:
+        active = data["shaderFlags1"].get("active", [])
+        info["castShadows"] = "Cast_Shadows" in active
+        info["receivesShadows"] = "Recieve_Shadows" in active
+    for key in ("shaderType", "uvOffset", "uvScale", "alpha", "sourceTexture"):
+        if key in data:
+            info[key] = data[key]
+    textures = data.get("textures")
+    if textures is None and block["type"] == "BSLightingShaderProperty":
+        tex_set_index = data.get("textureSet")
+        if tex_set_index is not None:
+            tex_block = by_index.get(tex_set_index)
+            if tex_block is not None and tex_block["type"] == "BSShaderTextureSet":
+                textures = tex_block.get("data", {}).get("textures")
+    if textures is not None:
+        info["textures"] = textures
+    return info
+
+
 def enrich_block(parsed: dict, block: dict, by_index: dict[int, dict] | None = None) -> dict:
     """Expand one parsed block for tool output: refs resolved, values inlined."""
     if by_index is None:
@@ -886,7 +1569,17 @@ def enrich_block(parsed: dict, block: dict, by_index: dict[int, dict] | None = N
         out["name"] = parsed["names"][str(block["index"])]
 
     for key, value in data.items():
-        if key in ("name", "target", "interpolator", "data", "textureSet"):
+        if key in (
+            "name",
+            "target",
+            "interpolator",
+            "data",
+            "textureSet",
+            "shader",
+            "skin",
+            "alphaProperty",
+            "geometryData",
+        ):
             continue
         if key in ("nextController",) and value is None:
             continue
@@ -901,6 +1594,36 @@ def enrich_block(parsed: dict, block: dict, by_index: dict[int, dict] | None = N
         anim = _resolve_float_animation(parsed, by_index, data.get("interpolator"))
         if anim is not None:
             out["animation"] = anim
+
+    if block_type in GEOMETRY_BLOCK_TYPES:
+        if data.get("shader") is not None:
+            out["shader"] = _shader_ref_info(parsed, by_index, data.get("shader"))
+        if data.get("skin") is not None:
+            out["skin"] = _ref_info(parsed, data.get("skin"))
+        if data.get("alphaProperty") is not None:
+            out["alphaProperty"] = _ref_info(parsed, data.get("alphaProperty"))
+        geometry_data_index = data.get("geometryData")
+        if geometry_data_index is not None:
+            out["geometryData"] = _ref_info(parsed, geometry_data_index)
+            geometry_block = by_index.get(geometry_data_index)
+            if geometry_block is not None and geometry_block["type"] == "NiTriShapeData":
+                source = geometry_block.get("data", {})
+                for key in (
+                    "vertexCount",
+                    "triangleCount",
+                    "vertexAttributes",
+                    "geometryDataFlags",
+                    "bounds",
+                    "boundingSphere",
+                    "positions",
+                    "uvs",
+                    "normals",
+                    "tangents",
+                    "colors",
+                    "triangles",
+                ):
+                    if key in source:
+                        out[key] = source[key]
 
     if block_type == "BSLightingShaderProperty" and data.get("textureSet") is not None:
         tex_set_index = data["textureSet"]
@@ -919,12 +1642,13 @@ def enrich_block(parsed: dict, block: dict, by_index: dict[int, dict] | None = N
 
 
 def summarize(parsed: dict) -> dict:
-    """Compact overview of a parsed NIF: format, type counts, controllers, shaders."""
+    """Compact overview of a parsed NIF: format, type counts, controllers, shaders, geometry."""
     types = parsed.get("blockTypes", [])
     counts = Counter(types)
     by_index = _block_index(parsed)
     controllers: list[dict] = []
     shaders: list[dict] = []
+    geometry: list[dict] = []
     for block in parsed.get("parsed", []):
         block_type = block["type"]
         if block_type.endswith("Controller"):
@@ -969,6 +1693,40 @@ def summarize(parsed: dict) -> dict:
             if view.get("incomplete"):
                 item["incomplete"] = True
             shaders.append(item)
+        elif block_type in GEOMETRY_BLOCK_TYPES:
+            view = enrich_block(parsed, block, by_index)
+            item = {"index": view["index"], "type": block_type}
+            if view.get("name"):
+                item["name"] = view["name"]
+            for key in (
+                "vertexCount",
+                "triangleCount",
+                "dynamicVertexCount",
+                "dataSize",
+                "bounds",
+            ):
+                if key in view:
+                    item[key] = view[key]
+            shader_view = view.get("shader")
+            if isinstance(shader_view, dict):
+                shader_item: dict[str, Any] = {
+                    "index": shader_view.get("index"),
+                    "type": shader_view.get("type"),
+                }
+                if "castShadows" in shader_view:
+                    shader_item["castShadows"] = shader_view["castShadows"]
+                textures = shader_view.get("textures") or []
+                first_texture = next((texture for texture in textures if texture), None)
+                if first_texture is None:
+                    first_texture = shader_view.get("sourceTexture")
+                if first_texture:
+                    shader_item["texture"] = first_texture
+                item["shader"] = shader_item
+            elif shader_view is not None:
+                item["shader"] = shader_view
+            if view.get("incomplete"):
+                item["incomplete"] = True
+            geometry.append(item)
     incomplete = sum(1 for block in parsed.get("parsed", []) if not block.get("complete"))
     fmt = parsed.get("format", {})
     small_format = {
@@ -986,14 +1744,20 @@ def summarize(parsed: dict) -> dict:
         )
         if key in fmt
     }
-    return {
+    geometry_total = len(geometry)
+    out: dict[str, Any] = {
         "format": small_format,
         "blockCounts": dict(counts.most_common()),
         "decodedBlockCount": len(parsed.get("parsed", [])),
         "incompleteBlocks": incomplete,
         "controllers": controllers,
         "shaders": shaders,
+        "geometry": geometry[:64],
     }
+    if geometry_total > 64:
+        out["geometryTruncated"] = True
+        out["geometryTotal"] = geometry_total
+    return out
 
 
 def find_blocks(
@@ -1018,6 +1782,9 @@ def find_blocks(
     elif selector == "shaders":
         candidates = [b for b in parsed_blocks if b["type"] in SHADER_PROPERTY_TYPES]
         selector_kind = "shaders"
+    elif selector in ("geometry", "shapes"):
+        candidates = [b for b in parsed_blocks if b["type"] in GEOMETRY_BLOCK_TYPES]
+        selector_kind = "geometry"
     else:
         exact = selector.lower()
         candidates = [b for b in parsed_blocks if b["type"].lower() == exact]
@@ -1061,12 +1828,12 @@ def find_blocks(
             ][:50]
             out["hint"] = (
                 "This block type exists in the file but is not decoded. Use "
-                "block_type='controllers', 'shaders', or a type from decodedTypes."
+                "block_type='controllers', 'shaders', 'geometry', or a type from decodedTypes."
             )
         else:
             out["hint"] = (
                 "No block of that type exists in the file. Use block_type='controllers', "
-                "'shaders', or a type from decodedTypes."
+                "'shaders', 'geometry', or a type from decodedTypes."
             )
         out["decodedTypes"] = decoded_types
     return out

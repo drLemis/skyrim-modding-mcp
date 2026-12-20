@@ -88,6 +88,22 @@ def main() -> int:
             engine.nif_summary("meshes/architecture/whiterun/wrterrain/wrwaterpool01.nif"),
             1200,
         )
+        show(
+            "nif_geometry positions",
+            engine.nif_geometry(
+                waterfall,
+                shape="WATER",
+                include=["positions", "triangles"],
+                max_vertices=4,
+                max_triangles=2,
+            ),
+            1600,
+        )
+        show(
+            "nif_query geometry",
+            engine.nif_query(waterfall, block_type="geometry", limit=1),
+            1200,
+        )
         show("script_info Quest", engine.script_info("Quest", function="GetState"), 900)
         show("find_scripts extends Quest", engine.find_scripts(extends="Quest", limit=3), 800)
         show(

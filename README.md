@@ -109,8 +109,9 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 | `skyrim_find_assets` | Search BSA entries by path substring or glob. |
 | `skyrim_asset_resolve` | Report loose file and archive matches for an asset path. Retries a bare model path with the `meshes/` prefix. |
 | `skyrim_asset_extract` | Extract one archive entry to a file and return its path. Retries a bare model path with the `meshes/` prefix. |
-| `skyrim_nif_summary` | Summarize one `.nif` mesh: format, block counts, controllers with target and key hints, shader materials with UV scale and textures. Accepts a bare model path. |
-| `skyrim_nif_query` | Return decoded mesh blocks with references resolved and animation keys inlined. `block_type` accepts an exact type, `controllers`, `shaders`, or is omitted for all decoded blocks. Accepts a bare model path. |
+| `skyrim_nif_summary` | Summarize one `.nif` mesh: format, block counts, controllers with target and key hints, shader materials with UV scale and textures, and a compact `geometry` list of shapes with counts, bounds, shader, and shadow flag. Accepts a bare model path. |
+| `skyrim_nif_query` | Return decoded mesh blocks with references resolved and animation keys inlined. `block_type` accepts an exact type, `controllers`, `shaders`, `geometry` (or `shapes`), or is omitted for all decoded blocks. Accepts a bare model path. |
+| `skyrim_nif_geometry` | Return geometry summaries or bounded raw mesh arrays for shapes in one `.nif`. Filter by `shape` substring or `block_index`. `include` accepts `positions` (`vertices`), `uvs`, `normals`, `tangents`, `colors`, `skin`, `triangles`, or `all`. Bounds results with `limit`, `max_vertices`, `max_triangles`, and `max_chars`. |
 | `skyrim_script_info` | Compiled Papyrus metadata for one script: parent, properties, variables, functions with params and flags, call targets, source line ranges. Optional `function` substring filter. |
 | `skyrim_find_scripts` | Search compiled scripts by name substring, `extends` class (includes transitive subclasses), defined function, property name, or call target substring. |
 | `skyrim_script_source` | Return bounded numbered lines from one loose `.psc` source file. |
@@ -220,7 +221,7 @@ Read that file with a normal file tool. File bytes never cross the MCP boundary.
 
 ## NIF meshes
 
-`skyrim_nif_summary` and `skyrim_nif_query` read a `.nif` asset directly from a loose file or an archive entry.
+`skyrim_nif_summary`, `skyrim_nif_query`, and `skyrim_nif_geometry` read a `.nif` asset directly from a loose file or an archive entry.
 Pass the model path from `skyrim_resolve` or `skyrim_fields`, for example `Effects\FXNecroTendrilRing.nif`.
 The server retries a bare model path with the `meshes/` prefix. A reply `path` is the resolved asset path, and `requestedPath` appears when the alias was used.
 Loose files win unless `archive` names one archive.
@@ -237,11 +238,54 @@ It decodes these block types by exact block size and verifies that the parser co
 | Color controllers | `BSEffectShaderPropertyColorController`, `BSLightingShaderPropertyColorController` |
 | Key data | `NiFloatInterpolator`, `NiFloatData`, `NiFloatExtraData`, `NiUVData` |
 | Shaders and textures | `BSLightingShaderProperty`, `BSEffectShaderProperty`, `BSWaterShaderProperty`, `BSSkyShaderProperty`, `BSShaderTextureSet` |
+| Modern geometry | `BSTriShape`, `BSDynamicTriShape`, `BSSubIndexTriShape` |
+| Legacy geometry | `NiTriShape`, `BSLODTriShape`, `NiTriShapeData` |
 
-Unknown blocks such as geometry, skin, collision, and particle data are skipped by their recorded byte size.
+Unknown blocks such as skin, collision, and particle system data are skipped by their recorded byte size.
 Vanilla UV scroll comes from shader float controllers, not `NiTextureTransformController`.
 In all 26,337 archived NIF files of the reference install, every decoded block consumed its full block size.
-The audit script also checks loose files: 38,369 NIFs and 391,384 decoded blocks total, with zero failures.
+The audit script also checks loose files: 38,369 NIFs and 534,833 decoded blocks total, with zero failures.
+Four community-edited loose meshes carry a stale or garbage data size word. The parser trusts the descriptor-derived vertex and triangle size in that case when the block has room.
+
+### Geometry
+
+`skyrim_nif_summary` adds a `geometry` list for every decoded shape block: `index`, `type`, `name` when present, `vertexCount`, `triangleCount`, `dynamicVertexCount` for `BSDynamicTriShape`, `dataSize`, computed shape-local `bounds` (`min`, `max`, `size`), and a compact `shader` summary with `index`, `type`, `castShadows`, and the first `texture`.
+More than 64 shapes sets `geometryTruncated: true` and `geometryTotal`.
+
+`skyrim_nif_query` with `block_type="geometry"` or `"shapes"`, or with an exact geometry type, returns full decoded geometry blocks.
+Each block includes `flags`, optional local `translation`, `rotation`, and `scale`, `boundingSphere`, `vertexDesc`, `vertexSize`, `vertexAttributes`, `vertexCount`, `triangleCount`, `dataSize`, `bounds`, and resolved `shader`, `skin`, and `alphaProperty` references.
+`shader` carries `castShadows`, `receivesShadows`, `shaderType`, `uvOffset`, `uvScale`, `textures` or `sourceTexture`, and `alpha`.
+`NiTriShape` and `BSLODTriShape` merge fields from their referenced `NiTriShapeData` block and keep a `geometryData` reference. `BSLODTriShape` adds `lodSizes`. `BSSubIndexTriShape` adds `numSegments` and `segments`.
+
+| Geometry block | Meaning |
+|---|---|
+| `BSTriShape` | Skyrim SE geometry with an interleaved vertex stream and triangle indexes. |
+| `BSDynamicTriShape` | FaceGen dynamic shape. When `dataSize` is 0, positions come from the dynamic Vector4 tail. |
+| `BSSubIndexTriShape` | `BSTriShape` plus a LOD segment table. |
+| `NiTriShape`, `BSLODTriShape` | Legacy geometry blocks that reference `NiTriShapeData`. `BSLODTriShape` adds three LOD sizes. |
+| `NiTriShapeData` | Vertex arrays, bounds, and triangles for legacy shape blocks. |
+
+Vertex rules:
+- `vertexSize` is `(vertexDesc & 0xF) * 4` bytes.
+- `vertexAttributes` lists active flags in order: `Vertex`, `UVs`, `UVs_2`, `Normals`, `Tangents`, `Vertex_Colors`, `Skinned`, `Land_Data`, `Eye_Data`, `Instance`, `Full_Precision`.
+- The parser checks that the computed attribute layout matches the stride and that `dataSize == stride * vertexCount + 6 * triangleCount`.
+- Triangle indexes must be below `vertexCount`.
+- Shapes with a nonzero `particleDataSize` skip the stored particle vertices, normals, and triangles.
+- Bounds come from vertex positions in shape-local NIF units. For FaceGen `BSDynamicTriShape` files with `dataSize == 0`, bounds come from the dynamic Vector4 positions.
+- Fast parsing skips vertex walks unless bounds or raw arrays are requested. The engine requests bounds for cached summary results and raw geometry calls.
+
+Raw geometry tool:
+
+```json
+{"path": "meshes/architecture/markarth/water/markarthwaterfallcliff02.nif", "shape": "WATER", "include": ["positions", "triangles"], "max_vertices": 3, "max_triangles": 2}
+```
+
+- `shape` matches shape names by case-insensitive substring. `block_index` selects one geometry block index.
+- Omitting `include` returns summary fields only. A call with raw arrays parses from the archive or loose file and skips the summary cache.
+- `include` accepts `positions` or `vertices`, `uvs`, `normals`, `tangents`, `colors`, `skin` (adds `skinWeights` and `skinBones`), `triangles`, or `all`.
+- Vertex arrays exist only when `dataSize > 0` and the matching attribute flag is set. FaceGen files with `dataSize == 0` return `positions` from the dynamic tail. Their UV, normal, and skin streams live in `NiSkinPartition`, which is not decoded here.
+- Raw arrays stop at `max_vertices` and `max_triangles` with `verticesTruncated` or `trianglesTruncated`. Shapes stop at `limit` and `max_chars` with `truncatedShapes`.
+- Summary results use the `nif_cache` table under key prefix `nif:v2:` and include computed bounds. Raw geometry calls are not cached.
 
 ### Waterfall example
 
@@ -456,7 +500,8 @@ Rebuild rules:
 
 ## Scope and limits
 
-- NIF decoding covers material and animation-controller blocks listed above. Geometry vertices, transforms, skinning, collision, particles, transform animation keys, and color interpolator keys are not decoded. The reader skips them by block size.
+- NIF geometry decoding covers `BSTriShape`, `BSDynamicTriShape`, `BSSubIndexTriShape`, `NiTriShape`, `BSLODTriShape`, and `NiTriShapeData`, including positions, UVs, normals, tangents, vertex colors, skin weights for modern shapes, and triangle indexes.
+- The NIF reader does not decode `NiSkinPartition` skin streams, collision, particle systems, transform animation keys, or color interpolator keys. It skips those blocks by recorded size.
 - NIF versions other than Skyrim 20.2.0.7 with stream 83 or 100 return a clear error.
 - FaceGen meshes can carry extra bytes after the block table. The reader keeps those bytes in `trailingBytes` and still decodes the shader blocks.
 - PEX metadata covers Skyrim 3.x scripts only. Call targets are stored as names, and only the first script object in a PEX file is indexed.
@@ -480,5 +525,5 @@ Set `SKYRIM_MODDING_MCP_HOME` to test the real home cache.
 `scripts/audit_vanilla.py` scans every `.nif` and `.pex` entry in the Data archives plus loose files.
 It fails on any parse error or incomplete decoded NIF block and exits with code 1.
 FaceGen trailing bytes stay informational.
-The reference install passed with 38,369 NIFs, 391,384 decoded blocks, 16,272 PEX files, and zero failures.
+The reference install passed with 38,369 NIFs, 534,833 decoded blocks, 16,272 PEX files, and zero failures.
 `--json` prints one machine-readable object. Desktop runs took about 60 to 190 seconds depending on disk cache state.
