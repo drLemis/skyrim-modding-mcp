@@ -8,10 +8,12 @@ The MCP server name is `skyrim-modding`. Tool names use the `skyrim_` prefix and
 It answers questions from a local SQLite index and returns compact JSON, so agents do not parse binary plugin, archive, mesh, or script bytes in the conversation.
 
 Coverage:
-- Plugin records, FormIDs, EditorIDs, load order, and reverse references.
-- BSA/BA2 archive entries and loose assets.
-- NIF meshes: materials, shaders, controllers, geometry bounds, and raw vertices and triangles.
-- Papyrus scripts: compiled PEX metadata and loose PSC source text.
+- Plugin records, FormIDs, EditorIDs, load order, reverse and forward references, override comparison, conflict search, and mod validation.
+- VMAD scripts, properties, fragments, aliases, quest/dialogue/scene summaries, and script attachment search.
+- Cell and worldspace placement, cell info, cell reference listing, and spatial nearest-reference search.
+- BSA/BA2 archive entries, loose assets, model lookup, DDS texture info, and NIF texture usage.
+- NIF meshes: materials, shaders, controllers, geometry bounds, scene graph, world bounds, skinning, collision, and raw vertices and triangles.
+- Papyrus scripts: compiled PEX metadata, call graphs, bytecode disassembly, and loose PSC source text.
 
 Links: [GitHub](https://github.com/drLemis/skyrim-modding-mcp) | [Issues](https://github.com/drLemis/skyrim-modding-mcp/issues)
 
@@ -135,7 +137,7 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 
 | Tool | Purpose |
 |---|---|
-| `skyrim_status` | Configured folders, `loadOrderMode`, load order source, `loadOrder.warnings`, index counts (`pexScripts`, `pexFunctions`, `pscSources`, `nifCache`, `refCache`, `lastIndexedAt`), indexing progress. |
+| `skyrim_status` | Configured folders, `loadOrderMode`, load order source, `loadOrder.warnings`, index counts (`pexScripts`, `pexFunctions`, `pscSources`, `nifCache`, `refCache`, `lastIndexedAt`), `featureLevel`, `missingCaches`, and indexing progress. |
 | `skyrim_configure` | Set and save `game_dir`, `data_dir`, `plugins_txt`, `loadorder_txt`, and `load_order_mode` (`auto`, `plugins_txt`, or `loadorder`). `full_rebuild=true` rereads all files. |
 | `skyrim_load_order` | Active plugins with load index, light flag, and record count. Also reports `mode`. |
 | `skyrim_resolve` | One RefID, FormID, or exact EditorID to identity, winning plugin, base object, `model`, and `modelAssetPath`. |
@@ -147,12 +149,34 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 | `skyrim_asset_extract` | Extract one archive entry to a file and return its path. Retries a bare model path with the `meshes/` prefix. |
 | `skyrim_nif_summary` | Summarize one `.nif` mesh: format, block counts, controllers with target and key hints, shader materials with UV scale and textures, and a compact `geometry` list of shapes with counts, bounds, shader, and shadow flag. Accepts a bare model path. |
 | `skyrim_nif_query` | Return decoded mesh blocks with references resolved and animation keys inlined. `block_type` accepts an exact type, `controllers`, `shaders`, `geometry` (or `shapes`), or is omitted for all decoded blocks. Accepts a bare model path. |
-| `skyrim_nif_geometry` | Return geometry summaries or bounded raw mesh arrays for shapes in one `.nif`. Filter by `shape` substring or `block_index`. `include` accepts `positions` (`vertices`), `uvs`, `normals`, `tangents`, `colors`, `skin`, `triangles`, or `all`. Bounds results with `limit`, `max_vertices`, `max_triangles`, and `max_chars`. |
+| `skyrim_nif_geometry` | Return geometry summaries or bounded raw mesh arrays for shapes in one `.nif`. Filter by `shape` substring or `block_index`. `include` accepts `positions` (`vertices`), `uvs`, `normals`, `tangents`, `colors`, `skin` (`bones`, `skinning`, `skinweights`), `triangles`, or `all`. Bounds results with `limit`, `max_vertices`, `max_triangles`, `max_bones`, `max_partitions`, and `max_chars`. |
+| `skyrim_nif_scene` | Return the NIF node tree with local and world transforms, shape placements and world-space bounds, shader links, shadow flags, skinning bones and partitions, and a collision summary. |
 | `skyrim_script_info` | Compiled Papyrus metadata for one script: parent, properties, variables, functions with params and flags, call targets, source line ranges. Optional `function` substring filter. |
 | `skyrim_find_scripts` | Search compiled scripts by name substring, `extends` class (includes transitive subclasses), defined function, property name, or call target substring. |
 | `skyrim_script_source` | Return bounded numbered lines from one loose `.psc` source file. |
 | `skyrim_search_scripts` | Search loose `.psc` source text for a literal string or regular expression and return path, line, and matching line. |
+| `skyrim_script_callers` | Find scripts and functions that call a target function or event, with optional parent class filter. |
+| `skyrim_script_call_graph` | Return incoming and outgoing call edges with call counts for one script or function. |
+| `skyrim_script_disassemble` | Return a bounded bytecode instruction listing for one function with opcodes, operands, literals, and source lines. |
 | `skyrim_find_references` | Reverse lookup: find active plugin records that reference a target RefID, FormID, or EditorID, grouped by referencing record with field paths and raw subrecord signatures. Optional `signature` filter. |
+| `skyrim_record_references` | Forward lookup: list every FormID target in one record from decoded fields, VMAD properties, fragments, and quest aliases. |
+| `skyrim_compare_record` | Compare copies of one FormID across plugins and group added, removed, and changed field paths. |
+| `skyrim_find_conflicts` | Find records overridden by multiple active plugins, with optional plugin and signature filters and change summaries. |
+| `skyrim_validate_mod` | Validate one plugin for missing masters, unresolved FormIDs, and missing models, textures, and scripts. |
+| `skyrim_vmad` | Decode VMAD scripts, properties, resolved FormID values, fragments, and quest aliases for one record. |
+| `skyrim_find_script_attachments` | Search active records by attached script name, property name, or FormID property value. |
+| `skyrim_quest_info` | Structured quest view with stages, objectives, aliases, scripts, fragments, conditions, and next-quest links. |
+| `skyrim_dialogue_search` | Search dialogue topics and responses by text, EditorID, or FormID. |
+| `skyrim_dialogue_info` | Return one dialogue topic with ordered responses, conditions, voice paths, scripts, and fragments. |
+| `skyrim_scene_info` | Structured scene view with actors, phases, actions, conditions, scripts, and fragments. |
+| `skyrim_where_is` | Return the cell, worldspace, grid, coordinates, base object, and source plugin for a reference or base object placements. |
+| `skyrim_cell_info` | Report interior or exterior cell status, names, lighting, water, location, and grid. |
+| `skyrim_cell_refs` | List placed references in one cell with signature, name, and base object filters. |
+| `skyrim_nearest_refs` | Find placed references within a radius of a worldspace point or reference, sorted by distance. |
+| `skyrim_find_by_model` | Find records by model path pattern, with optional plugin and signature filters. |
+| `skyrim_texture_info` | Read a DDS texture from a loose file or archive and report dimensions, format, mip count, cubemap flag, and estimated VRAM. |
+| `skyrim_find_asset_usage` | Map a model or texture path to the NIF assets and records that use it. |
+| `skyrim_gamesetting` | Search GMST records by EditorID or value, with optional type and plugin filters. |
 
 FormID input accepts `000EBEBF`, `0x0010CC8E`, `Skyrim.esm:0x0EBEBF`, or `FormID: 0xFE00083F`.
 Pass `plugin="Skyrim.esm"` with a local object id such as `0x0EBEBF`.
@@ -317,10 +341,20 @@ Raw geometry tool:
 
 - `shape` matches shape names by case-insensitive substring. `block_index` selects one geometry block index.
 - Omitting `include` returns summary fields only. A call with raw arrays parses from the archive or loose file and skips the summary cache.
-- `include` accepts `positions` or `vertices`, `uvs`, `normals`, `tangents`, `colors`, `skin` (adds `skinWeights` and `skinBones`), `triangles`, or `all`.
-- Vertex arrays exist only when `dataSize > 0` and the matching attribute flag is set. FaceGen files with `dataSize == 0` return `positions` from the dynamic tail. Their UV, normal, and skin streams live in `NiSkinPartition`, which is not decoded here.
-- Raw arrays stop at `max_vertices` and `max_triangles` with `verticesTruncated` or `trianglesTruncated`. Shapes stop at `limit` and `max_chars` with `truncatedShapes`.
-- Summary results use the `nif_cache` table under key prefix `nif:v2:` and include computed bounds. Raw geometry calls are not cached.
+- `include` accepts `positions` or `vertices`, `uvs`, `normals`, `tangents`, `colors`, `skin` (adds `skinWeights`, `skinBones`, and partition data), `triangles`, or `all`.
+- Vertex arrays exist only when `dataSize > 0` and the matching attribute flag is set. FaceGen files with `dataSize == 0` return `positions` from the dynamic tail. Their UV, normal, and skin streams live in `NiSkinPartition` and appear through the skin fields.
+- Raw arrays stop at `max_vertices`, `max_triangles`, `max_bones`, and `max_partitions` with matching truncation flags. Shapes stop at `limit` and `max_chars` with `truncatedShapes`.
+- Summary results use the `nif_cache` table under key prefix `nif:v3:` and include computed bounds. Raw geometry calls are not cached.
+
+### Scene graph, skinning, and collision
+
+`skyrim_nif_scene` returns the node tree, shape placements, and world-space bounds:
+
+- `nodes` lists each node with `index`, `type`, optional `name`, `parent`, `depth`, `children`, `local` transform, and `world` transform. Transforms contain `translation`, `rotation` in NIF column-major order, and `scale`.
+- `shapes` lists each geometry shape with its node placement, shape-local `bounds`, transformed `worldBounds`, `shader`, `shadowFlags`, optional `alphaProperty` and `geometryData` refs, and skin fields. Shapes without a shader keep explicit `shader: null` and `shadowFlags` with null values.
+- Skinned shapes set `hasSkin: true` and include bone names and indices, skeleton root, dismember partitions, and bounded partition summaries. `max_bones` and `max_partitions` bound the output and set truncation flags.
+- `collision` lists linked collision objects, bodies, and shapes with bounds and collision material names. It includes explicit `unsupported` and `missing` entries and omits raw hull vertex, triangle, index, and MOPP arrays.
+- Scene results use a scene-specific `nif_cache` prefix so old summary cache rows cannot hide new fields.
 
 ### Waterfall example
 
@@ -346,9 +380,9 @@ Requesting an exact type that exists in the file but is not decoded returns its 
 
 ## Papyrus scripts
 
-`skyrim_script_info` and `skyrim_find_scripts` read compiled `.pex` metadata from the index.
+`skyrim_script_info`, `skyrim_find_scripts`, `skyrim_script_callers`, and `skyrim_script_call_graph` read compiled `.pex` metadata from the index.
 `skyrim_script_source` and `skyrim_search_scripts` read loose `.psc` source text that the server stores in SQLite.
-No script is extracted or parsed during a tool call.
+`skyrim_script_disassemble` reads and parses the selected `.pex` on demand.
 
 ### Index coverage
 
@@ -416,6 +450,20 @@ Search time depends on the number of indexed source files and the query.
 Use the source tools together with the metadata tools.
 `skyrim_script_info` tells you the signature and call list of a function.
 `skyrim_script_source` reads the matching function body once you know its debug line range.
+
+### Call graph and disassembly
+
+`skyrim_script_callers` finds scripts and functions that call a target function or event. It accepts `function`, `event`, or `parent` filters and returns caller script, state, function, and callee.
+
+`skyrim_script_call_graph` returns incoming and outgoing edges with call counts for one `script` or `function`. Both tools use the indexed PEX metadata across loose files and archives.
+
+`skyrim_script_disassemble` returns a bounded instruction listing for one function:
+
+```json
+{"script": "Quest", "function": "GetState", "max_instructions": 50}
+```
+
+Each instruction includes `index`, `opcode`, typed `operands`, `literals`, and debug source `line` when present. `state` selects a non-default state. `max_instructions` and `max_chars` bound the reply and set truncation metadata. Invalid script, function, or state names return close-match suggestions.
 
 ### Script limits
 
@@ -495,6 +543,64 @@ Limits:
 - When the schema decoder rejects a record, the reply still lists raw subrecord signatures for every matching record.
 - Very small object ids could rarely match raw bytes inside non-FormID binary arrays. Check `fields` and `subrecords` before you trust a raw-only hit.
 
+## VMAD, quests, dialogue, and scenes
+
+`skyrim_vmad(query, plugin=None)` decodes a record VMAD directly from plugin bytes. It accepts an exact EditorID or FormID and does not depend on generic schema decoding. It returns attached scripts, property names and types, scalar and array values, and resolved FormID property values with target identity and source plugin.
+
+The decoder also returns fragment and alias data:
+
+- Quest records return stage fragments, alias bindings, and an empty `objectiveFragments` list.
+- Dialogue responses return response fragments and an empty `topicFragments` list.
+- Scenes return scene and phase fragments and an empty `actionFragments` list.
+- Each fragment includes `kind`, `index`, `scriptName`, and `fragmentName`. Aliases include their object, version, format, and scripts.
+
+Skyrim VMAD has no objective, topic, or scene-action fragment table. Those output sections remain explicit empty lists for a stable shape.
+
+`skyrim_find_script_attachments(script=None, property_name=None, formid=None, plugin=None, limit=25)` searches active winning records by attached script name, property name, or FormID property value. It groups matches by record and caches parsed VMAD data in memory until a plugin or the load order changes.
+
+Structured record views:
+
+- `skyrim_quest_info(query, plugin=None)` returns stages with log entries and completion flags, objectives, aliases, scripts, fragments, conditions, and next-quest links.
+- `skyrim_dialogue_search(query, plugin=None, limit=25)` searches topics and responses by text, EditorID, or FormID.
+- `skyrim_dialogue_info(query, plugin=None)` returns one topic with ordered responses, conditions, voice paths, scripts, and fragments.
+- `skyrim_scene_info(query, plugin=None)` returns actors, phases, actions, conditions, scripts, and fragments in order.
+
+Unknown sections appear as explicit empty lists instead of omitted keys.
+
+## Forward references, diffs, and validation
+
+`skyrim_record_references(query, plugin=None)` returns every FormID target in one record. Each entry includes `fieldPath`, raw and normalized FormID, source plugin, status, target signature, EditorID, name, and winning plugin. The scan covers schema-decoded fields, VMAD properties, VMAD object arrays, quest alias objects, and alias script properties. Unresolved targets keep `rawFormId` with `status: "unresolved"`.
+
+`skyrim_compare_record(query, plugins, plugin=None, reference_plugin=None)` compares copies of one FormID across plugins. It groups `added`, `removed`, and `changed` field paths, shows values from each plugin, and identifies the winning plugin under the active load order.
+
+`skyrim_find_conflicts(plugin=None, signature=None, limit=25)` lists records overridden by multiple active plugins. Each conflict includes record identity, ordered overriding plugins, the winning plugin, and a bounded change summary from `skyrim_compare_record`.
+
+`skyrim_validate_mod(plugin, limit=100)` checks one active plugin for missing masters, unresolved FormIDs, and missing models, textures, and scripts. Loose files win over archive entries. Each finding includes `severity`, `kind`, record identity, `fieldPath`, and `assetPath` when present. The reply includes counts by severity and kind and reports truncation.
+
+## Cells and spatial lookup
+
+`skyrim_where_is(query, plugin=None, kind=None, limit=50)` maps a placed reference to its cell, worldspace, exterior grid, coordinates, base object, and source plugin. A query that resolves to REFR or ACHR returns one placement. Any other record is treated as a base object and returns its placements. Pass `kind="reference"` or `kind="base"` to force one interpretation.
+
+`skyrim_cell_info(query, plugin=None)` reports interior or exterior status, names, flags, worldspace, grid, lighting, water, and location. `skyrim_cell_refs(query, plugin=None, signature=None, name=None, base=None, base_object=None, limit=100)` lists placed references with RefID, base object, signature, position, and rotation.
+
+`skyrim_nearest_refs(ref=None, worldspace=None, x=None, y=None, z=None, plugin=None, radius=1024, limit=25)` finds placed references around a source reference or a worldspace point. Results sort by distance and include RefID, base object, signature, cell, and coordinates. The source reference is excluded. `limit` caps at 200.
+
+These tools use the optional `cell_placements` feature cache. The server builds it lazily on the first query and reuses it until plugin files or the load order change.
+
+## Assets and textures
+
+`skyrim_find_by_model(pattern, plugin=None, signature=None, limit=50)` searches indexed records by model path substring or wildcard. It returns record identity, model path, `modelAssetPath`, winning plugin, and loose or archive asset source.
+
+`skyrim_texture_info(path, archive=None)` reads a Data-relative DDS path from a loose file or archive entry. It reports width, height, format, mip count, cubemap flag, faces, array size, and estimated VRAM. It handles common legacy formats and DX10 headers. Loose files win unless `archive` names one archive.
+
+`skyrim_find_asset_usage(query, limit=50)` maps a `.nif` model path or `.dds` texture path to NIF assets and records. Model queries return one NIF group. Texture queries list NIF assets that reference the texture, grouped by NIF path, then list records that use each NIF. Results show loose or archive source and source plugin. The optional `nif_texture_usage` feature cache builds lazily on the first texture query. Its cold build parses indexed model NIFs, so build time depends on model count and archive state.
+
+## Game settings and lookup suggestions
+
+`skyrim_gamesetting(query=None, plugin=None, type=None, limit=25)` searches GMST records by EditorID or value. It returns each match with EditorID, value, type, and plugin. `type` filters by value type and `plugin` filters by source plugin.
+
+Lookup tools return up to five close matches on a miss. Suggestions appear in the error reply or `suggestions` field without changing the result shape of a successful lookup.
+
 ## Indexing, cache, and speed
 
 The index stores these SQLite tables:
@@ -506,6 +612,9 @@ The index stores these SQLite tables:
 - `pex_sources`, `pex_scripts`, `pex_functions`, `pex_properties`, `pex_variables`: compiled Papyrus script metadata from archives and loose files.
 - `psc_sources`: loose `.psc` source text with path, file name, size, and mtime for bounded reading and text search.
 - `ref_cache`: cached reverse-reference scan results keyed by target identity, signature filter, and plugin stamp hash.
+- `index_features`: feature cache state and version rows. The `meta` table also stores `index_feature_level`.
+- `cell_placements`, `cell_definitions`, and `cell_cache_meta`: optional cell placement cache used by `skyrim_where_is` and `skyrim_nearest_refs`.
+- `asset_usage_nif_textures`: optional NIF-to-texture mapping used by `skyrim_find_asset_usage`.
 
 Cache files:
 - `cache/bounds/`: one compact `.bounds` file per active plugin with record boundaries for reverse-reference scans. Each file is validated by plugin size, mtime in nanoseconds, and a bounds version.
@@ -514,6 +623,7 @@ Cache files:
 - `plugins`, `records`, `archives`, and `entries`.
 - `pexScripts`, `pexFunctions`, and `pscSources` from the Papyrus tables.
 - `nifCache` and `refCache` from the cache tables.
+- `featureLevel` and `missingCaches` for optional feature caches.
 - `dbPath` and `dbSizeMb`.
 - `lastIndexedAt` as a UTC ISO timestamp when the `meta` table has `last_indexed_at`.
 
@@ -523,6 +633,8 @@ Cache files:
 Rebuild rules:
 - Each plugin or archive is checked by size and mtime in nanoseconds. Unchanged files are skipped.
 - A changed file replaces only its own rows inside one transaction.
+- A 0.1.0 index opens at schema version 1 without a full rebuild. The server adds the feature state table and marks the index at feature level 2.
+- Optional feature caches build lazily when a tool needs them. `skyrim_status.index.missingCaches` lists caches that are absent or incomplete. A full rebuild clears feature cache state.
 - The first build time and database size depend on the number of active plugins, records, archives, entries, loose scripts, and feature caches. Later starts reuse the cache unless files change.
 - A typical incremental change reindexes one small development plugin.
 - Decoded record fields are cached in memory and in `object_cache`. Repeat `skyrim_fields` calls return from cache.
@@ -536,14 +648,18 @@ Rebuild rules:
 
 ## Scope and limits
 
-- NIF geometry decoding covers `BSTriShape`, `BSDynamicTriShape`, `BSSubIndexTriShape`, `NiTriShape`, `BSLODTriShape`, and `NiTriShapeData`, including positions, UVs, normals, tangents, vertex colors, skin weights for modern shapes, and triangle indexes.
-- The NIF reader does not decode `NiSkinPartition` skin streams, collision, particle systems, transform animation keys, or color interpolator keys. It skips those blocks by recorded size.
+- NIF geometry decoding covers `BSTriShape`, `BSDynamicTriShape`, `BSSubIndexTriShape`, `NiTriShape`, `BSLODTriShape`, and `NiTriShapeData`, including positions, UVs, normals, tangents, vertex colors, skin weights, and triangle indexes.
+- NIF scene decoding covers node transforms, skin instances, skin data, skin partitions, collision objects, collision bodies, and common collision shapes. It omits raw collision hull vertex, triangle, index, and MOPP arrays.
+- The NIF reader skips unsupported blocks, particle systems, transform animation keys, and color interpolator keys by recorded size.
 - NIF versions other than Skyrim 20.2.0.7 with stream 83 or 100 return a clear error.
 - FaceGen meshes can carry extra bytes after the block table. The reader keeps those bytes in `trailingBytes` and still decodes the shader blocks.
 - PEX metadata covers Skyrim 3.x scripts only. Call targets are stored as names, and only the first script object in a PEX file is indexed.
 - Source reading and text search need loose `.psc` files under Data. They do not read source from archives.
+- VMAD decoding covers scripts, properties, quest aliases, and the fragment tables that Skyrim stores for QUST, INFO, SCEN, PACK, and PERK records. Skyrim has no objective, topic, or scene-action fragment table.
+- Cell placement caches cover active plugins in the load order. Exterior cells use worldspace grid coordinates.
+- Validation checks active plugins and indexed assets. It does not run the game or verify runtime behavior.
 - Archive index covers `.bsa` and `.ba2` files in the Data folder root.
-- Loose files are checked directly on `skyrim_asset_resolve` and `skyrim_asset_extract`. Loose files are not part of the search index.
+- Loose files are checked directly on `skyrim_asset_resolve`, `skyrim_asset_extract`, `skyrim_texture_info`, and model queries. Loose files are not part of the archive entry search index.
 - Load order comes from text lists. It does not read MO2 profiles or Vortex state files directly.
 
 ## Development
@@ -553,6 +669,7 @@ uv run pytest -q
 uv run python tests/smoke_skyrim.py "C:\Games\Skyrim Special Edition"
 uv run python scripts/audit_vanilla.py "C:\Games\Skyrim Special Edition"
 uv run python scripts/audit_vanilla.py "C:\Games\Skyrim Special Edition" --json
+uv run python scripts/audit_vanilla.py "C:\Games\Skyrim Special Edition" --deep-geometry
 ```
 
 The smoke script uses a temporary home folder when `SKYRIM_MODDING_MCP_HOME` is unset and leaves the real config untouched.
@@ -562,7 +679,7 @@ Set `SKYRIM_MODDING_MCP_HOME` to test the real home cache.
 It fails on any parse error or incomplete decoded NIF block and exits with code 1.
 FaceGen trailing bytes stay informational.
 The audit script exits with code 0 when every decoded NIF block and PEX file parses cleanly. Counts depend on installed plugins, archives, loose files, and mods.
-`--json` prints one machine-readable object. Run time depends on archive count, NIF count, and disk cache state.
+`--json` prints one machine-readable object. Run time depends on archive count, NIF count, and disk cache state. `--deep-geometry` also walks geometry vertices and triangles and reports geometry coverage.
 
 ## License
 
