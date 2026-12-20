@@ -1,0 +1,26 @@
+"""NIF scene graph tool: node tree, shape placement, and world-space bounds."""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
+    @mcp.tool(annotations=READ_ONLY)
+    def skyrim_nif_scene(
+        ctx: Any,
+        path: str,
+        archive: str | None = None,
+    ) -> dict[str, Any]:
+        """Return the node tree, shape placements, and world-space bounds for one .nif mesh.
+
+        path accepts a Data-relative asset path or a model path relative to meshes/. The server retries with meshes/ prepended when the path is not found. path in the reply is the resolved asset path, and requestedPath appears when the alias was used.
+        Loose files win over archive entries unless archive names one archive.
+        nodes lists each node in tree order with index, type, optional name, parent, depth, children, local transform, and world transform. A transform has translation, rotation in NIF column-major order, and scale.
+        shapes lists each geometry shape with index, type, optional name, parent node, parentName, depth, local transform, world transform, shape-local bounds, worldBounds, resolved shader with castShadows and receivesShadows, shadowFlags, and skin, alphaProperty, and geometryData refs when present.
+        worldBounds reflect the node and shape transforms over the shape-local bounding box corners.
+        """
+        return call(
+            ctx,
+            lambda engine: engine.nif_scene(path, archive=archive),
+        )

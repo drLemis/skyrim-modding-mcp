@@ -42,12 +42,14 @@ from .ids import (
 from .index import PLACED_SIGS, Progress, Store, reconcile_index
 from .loadorder import OrderEntry, auto_mode_warnings, build_load_order
 from .nif import GEOMETRY_BLOCK_TYPES, NifError, parse_nif
+from .nif import build_scene as build_nif_scene
 from .nif import enrich_block as enrich_nif_block
 from .nif import find_blocks as find_nif_blocks
 from .nif import summarize as summarize_nif
 
 NIF_CACHE_PREFIX = "nif:v2:"
 from .references import bounds_file_path, scan_plugin_references
+from . import script_graph
 from .vmad import VmadError, format_vmad, parse_vmad
 
 MAX_PLUGIN_HANDLES = 4
@@ -1727,6 +1729,7 @@ class Engine:
         path: str,
         archive: str | None = None,
         geometry_fields: frozenset[str] | None = None,
+        scene: bool = False,
     ) -> tuple[dict, dict, str, str | None]:
         requested = normalize_asset_path(path)
         try:
@@ -1797,20 +1800,21 @@ class Engine:
                 "Use skyrim_asset_resolve to check the path."
             )
 
+        cache_prefix = f"{NIF_CACHE_PREFIX}scene:" if scene else NIF_CACHE_PREFIX
         if chosen_loose:
             try:
                 st = loose_path.stat()
             except OSError as exc:
                 raise EngineError(f"Cannot read loose file {loose_path}: {exc}") from exc
             cache_key = (
-                f"{NIF_CACHE_PREFIX}loose:{norm}:{int(st.st_size)}:{int(st.st_mtime_ns)}"
+                f"{cache_prefix}loose:{norm}:{int(st.st_size)}:{int(st.st_mtime_ns)}"
             )
             source: dict[str, Any] = {"kind": "loose", "path": str(loose_path)}
         else:
             assert chosen_row is not None
             display = str(chosen_row["archive_display"])
             cache_key = (
-                f"{NIF_CACHE_PREFIX}archive:{norm}:{archive_key(display)}:"
+                f"{cache_prefix}archive:{norm}:{archive_key(display)}:"
                 f"{int(chosen_row['archive_mtime_ns'])}:{int(chosen_row['size'])}:"
                 f"{chosen_row['raw_path']}"
             )
@@ -1858,7 +1862,10 @@ class Engine:
 
         try:
             parsed = parse_nif(
-                bytes(data), geometry_fields=geometry_fields, include_bounds=True
+                bytes(data),
+                geometry_fields=geometry_fields,
+                include_bounds=True,
+                scene=scene,
             )
         except NifError as exc:
             raise EngineError(f"Cannot decode {norm}: {exc}") from exc
@@ -1899,6 +1906,36 @@ class Engine:
             if summary.get("geometryTruncated"):
                 out["geometryTruncated"] = True
                 out["geometryTotal"] = summary.get("geometryTotal", len(summary["geometry"]))
+            if requested_path is not None:
+                out["requestedPath"] = requested_path
+            return out
+
+    def nif_scene(
+        self,
+        path: str,
+        archive: str | None = None,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            parsed, source, resolved_path, requested_path = self._load_nif(
+                path, archive, scene=True
+            )
+            scene = build_nif_scene(parsed)
+            fmt = parsed.get("format", {})
+            out: dict[str, Any] = {
+                "ok": True,
+                "path": resolved_path,
+                "source": source,
+                "format": {
+                    "version": fmt.get("version"),
+                    "blocks": fmt.get("blockCount"),
+                    "roots": fmt.get("roots"),
+                },
+                "nodeCount": len(scene["nodes"]),
+                "shapeCount": len(scene["shapes"]),
+                "nodes": scene["nodes"],
+                "shapes": scene["shapes"],
+            }
             if requested_path is not None:
                 out["requestedPath"] = requested_path
             return out
@@ -2130,6 +2167,52 @@ class Engine:
 
     def _pick_pex_row(self, rows: list[dict]) -> dict:
         return self._sort_pex_rows(rows)[0]
+
+    def _raise_script_graph_error(self, exc: script_graph.ScriptGraphError) -> None:
+        error = EngineError(str(exc))
+        if exc.suggestions:
+            error.suggestions = exc.suggestions  # type: ignore[attr-defined]
+        raise error from exc
+
+    def script_callers(
+        self,
+        function: str | None = None,
+        event: str | None = None,
+        parent: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            try:
+                return script_graph.find_callers(
+                    self._db().conn,
+                    function=function,
+                    event=event,
+                    parent=parent,
+                    limit=limit,
+                    pick_row=self._pick_pex_row,
+                )
+            except script_graph.ScriptGraphError as exc:
+                self._raise_script_graph_error(exc)
+
+    def script_call_graph(
+        self,
+        script: str | None = None,
+        function: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            try:
+                return script_graph.call_graph(
+                    self._db().conn,
+                    script=script,
+                    function=function,
+                    limit=limit,
+                    pick_row=self._pick_pex_row,
+                )
+            except script_graph.ScriptGraphError as exc:
+                self._raise_script_graph_error(exc)
 
     def script_info(
         self,
@@ -2940,3 +3023,22 @@ class Engine:
         if payload.get("warnings"):
             out["warnings"] = payload["warnings"]
         return out
+
+    # ------------------------------------------------------- override compare
+
+    def compare_record(
+        self,
+        query: Any,
+        plugins: list[str],
+        plugin: str | None = None,
+        reference_plugin: str | None = None,
+    ) -> dict:
+        from .compare import compare_engine_record
+
+        return compare_engine_record(
+            self,
+            query,
+            plugins,
+            plugin=plugin,
+            reference_plugin=reference_plugin,
+        )
