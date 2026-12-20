@@ -47,7 +47,11 @@ from .disasm import (
     disassemble_pex,
 )
 from .index import PLACED_SIGS, Progress, Store, reconcile_index
-from .index_features import FeatureError, feature_cache_status
+from .index_features import (
+    FeatureError,
+    feature_cache_status,
+    register_builtin_features,
+)
 from .index_features import ensure_feature_cache as _ensure_feature_cache
 from .loadorder import OrderEntry, auto_mode_warnings, build_load_order
 from .models import model_asset_path, model_pattern_matches, normalize_model_pattern
@@ -691,6 +695,7 @@ class Engine:
             out["loadorderTxt"] = str(loadorder_path) if loadorder_path else None
             entries, info = self._current_order()
             conn = self._db().conn
+            register_builtin_features()
             plugin_row = conn.execute(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(record_count), 0) AS records, "
                 "COALESCE(SUM(light), 0) AS lights FROM plugins"

@@ -26,7 +26,7 @@ class DisasmError(ValueError):
         self.suggestions = list(suggestions or [])
 
 
-def _suggest(term: str, candidates: list[str], limit: int = 8) -> list[str]:
+def _suggest(term: str, candidates: list[str], limit: int = 5) -> list[str]:
     """Return candidate names that resemble a missing name."""
     unique: list[str] = []
     seen: set[str] = set()

@@ -128,6 +128,7 @@ def _nif_with_textures(textures: list[str]) -> bytes:
 @pytest.fixture(autouse=True)
 def _restore_feature_registry():
     snapshot = dict(index_features._FEATURES)
+    index_features._FEATURES.clear()
     try:
         yield
     finally:

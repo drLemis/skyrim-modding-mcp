@@ -125,6 +125,19 @@ def registered_features() -> list[FeatureSpec]:
     return list(_FEATURES.values())
 
 
+def register_builtin_features() -> None:
+    """Register the feature caches that ship with the server.
+
+    Engine startup calls this before opening the store so status reports the
+    real missing caches on an upgraded 0.1.0 index. Imports stay local to avoid
+    a circular import between engine.py and the feature modules.
+    """
+    from . import asset_usage, cells
+
+    cells.ensure_registered()
+    asset_usage.register_feature_cache()
+
+
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)

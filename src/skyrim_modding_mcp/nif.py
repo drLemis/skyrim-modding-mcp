@@ -4145,14 +4145,18 @@ def build_scene(
                 world_bounds = _world_bounds(bounds, world)
                 if world_bounds is not None:
                     entry["worldBounds"] = world_bounds
+            entry["shader"] = None
+            entry["shadowFlags"] = {
+                "castShadows": None,
+                "receivesShadows": None,
+            }
             if data.get("shader") is not None:
                 shader = _scene_shader(parsed, by_index, int(data["shader"]))
                 entry["shader"] = shader
-                if "castShadows" in shader or "receivesShadows" in shader:
-                    entry["shadowFlags"] = {
-                        "castShadows": shader.get("castShadows"),
-                        "receivesShadows": shader.get("receivesShadows"),
-                    }
+                entry["shadowFlags"] = {
+                    "castShadows": shader.get("castShadows"),
+                    "receivesShadows": shader.get("receivesShadows"),
+                }
             skin_info = resolve_skin_info(
                 parsed,
                 data,

@@ -258,6 +258,7 @@ def _override_plugin() -> bytes:
 @pytest.fixture(autouse=True)
 def _restore_feature_registry():
     snapshot = dict(index_features._FEATURES)
+    index_features._FEATURES.clear()
     try:
         yield
     finally:

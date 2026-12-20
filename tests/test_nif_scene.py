@@ -289,6 +289,29 @@ def test_build_scene_shape_shader_links_and_shadow_flags() -> None:
     }
 
 
+def test_build_scene_shapes_without_shader_keep_explicit_fields() -> None:
+    root = _node_payload(0, children=(1,))
+    shape = _shape_payload(
+        1,
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+        shader_index=-1,
+    )
+    data = _make_sse_nif(
+        ["NiNode", "BSTriShape"],
+        [root, shape],
+        [0, 1],
+        ["Root", "NoShader"],
+        roots=(0,),
+    )
+    scene = build_scene(parse_nif(data, include_bounds=True, scene=True))
+    shape_out = scene["shapes"][0]
+    assert shape_out["shader"] is None
+    assert shape_out["shadowFlags"] == {
+        "castShadows": None,
+        "receivesShadows": None,
+    }
+
+
 def test_tool_module_registers_skyrim_nif_scene() -> None:
     captured: dict[str, object] = {}
 

@@ -289,6 +289,23 @@ def test_disassemble_invalid_script_and_function_names_suggest_matches() -> None
     assert "MyScript" in script_exc.value.suggestions
 
 
+def test_disassemble_suggestions_are_capped_at_five() -> None:
+    parsed = {
+        "objects": [
+            {
+                "name": "ManyFunctions",
+                "functions": [
+                    {"name": f"MissingThing{i}", "state": ""}
+                    for i in range(8)
+                ],
+            }
+        ]
+    }
+    with pytest.raises(DisasmError) as exc_info:
+        disassemble_parsed(parsed, "MissingThin")
+    assert 0 < len(exc_info.value.suggestions) <= 5
+
+
 def test_bound_instructions_reports_instruction_and_char_truncation() -> None:
     decoded = disassemble_pex(_sample_pex(), "LongFn")
     instructions = decoded["instructions"]

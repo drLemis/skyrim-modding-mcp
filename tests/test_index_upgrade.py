@@ -26,6 +26,7 @@ from skyrim_modding_mcp.index_features import (
 @pytest.fixture(autouse=True)
 def _isolate_feature_registry():
     snapshot = dict(index_features._FEATURES)
+    index_features._FEATURES.clear()
     try:
         yield
     finally:
@@ -157,7 +158,12 @@ def test_engine_status_reports_feature_level_and_missing_caches(
     try:
         status = engine.status()
         assert status["index"]["featureLevel"] == INDEX_FEATURE_LEVEL
-        assert status["index"]["missingCaches"] == ["cell_map", "asset_usage"]
+        assert status["index"]["missingCaches"] == [
+            "cell_map",
+            "asset_usage",
+            "cell_placements",
+            "nif_texture_usage",
+        ]
         assert status["index"]["records"] == 1
         assert status["index"]["plugins"] == 1
     finally:
@@ -196,7 +202,11 @@ def test_query_builds_only_the_missing_cache_it_needs(
         assert _table_keys(conn, "cell_map_cache") == ["a", "b"]
         assert conn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 1
         status = engine.status()
-        assert status["index"]["missingCaches"] == ["asset_usage"]
+        assert status["index"]["missingCaches"] == [
+            "asset_usage",
+            "cell_placements",
+            "nif_texture_usage",
+        ]
         assert status["index"]["records"] == 1
     finally:
         engine.shutdown()
