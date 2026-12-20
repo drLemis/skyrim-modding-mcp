@@ -40,6 +40,8 @@ from .ids import (
     safe_relative_parts,
 )
 from .index import PLACED_SIGS, Progress, Store, reconcile_index
+from .index_features import FeatureError, feature_cache_status
+from .index_features import ensure_feature_cache as _ensure_feature_cache
 from .loadorder import OrderEntry, auto_mode_warnings, build_load_order
 from .nif import GEOMETRY_BLOCK_TYPES, NifError, parse_nif
 from .nif import build_scene as build_nif_scene
@@ -657,6 +659,7 @@ class Engine:
             meta_row = conn.execute(
                 "SELECT value FROM meta WHERE key = 'last_indexed_at'"
             ).fetchone()
+            feature_info = feature_cache_status(conn)
             db_path = index_db_path()
             db_size = 0
             for suffix in ("", "-wal"):
@@ -691,6 +694,8 @@ class Engine:
                 "pscSources": int(cache_row["psc_sources"] or 0),
                 "nifCache": int(cache_row["nif_cache"] or 0),
                 "refCache": int(cache_row["ref_cache"] or 0),
+                "featureLevel": feature_info["featureLevel"],
+                "missingCaches": feature_info["missingCaches"],
                 "dbPath": str(db_path),
                 "dbSizeMb": round(db_size / (1024 * 1024), 1),
             }
@@ -706,6 +711,21 @@ class Engine:
             elif out["indexing"].get("errors"):
                 out["hint"] = "Index build reported errors. See indexing.errors."
             return out
+
+    def ensure_feature_cache(self, name: str, *, force: bool = False) -> bool:
+        """Build one optional feature cache when missing, without a full re-index."""
+        with self.lock:
+            self._require_configured()
+            try:
+                return _ensure_feature_cache(
+                    self._db().conn,
+                    name,
+                    data_dir=Path(self.cfg.data_dir) if self.cfg.data_dir else None,
+                    progress=self.progress,
+                    force=force,
+                )
+            except FeatureError as exc:
+                raise EngineError(str(exc)) from exc
 
     # ------------------------------------------------------------- load order
 
