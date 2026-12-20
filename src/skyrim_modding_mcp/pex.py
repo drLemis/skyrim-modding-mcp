@@ -62,6 +62,15 @@ VALUE_INTEGER = 3
 VALUE_FLOAT = 4
 VALUE_BOOL = 5
 
+VALUE_TYPE_NAMES: dict[int, str] = {
+    VALUE_NULL: "null",
+    VALUE_IDENTIFIER: "identifier",
+    VALUE_STRING: "string",
+    VALUE_INTEGER: "integer",
+    VALUE_FLOAT: "float",
+    VALUE_BOOL: "bool",
+}
+
 
 class PexError(ValueError):
     """Raised when bytes do not form a supported Skyrim PEX file."""
@@ -160,11 +169,37 @@ def _operand_name(value: tuple[int, Any]) -> str | None:
     return None
 
 
+def _instruction_json(
+    name: str,
+    operands: list[tuple[int, Any]],
+    index: int,
+    line: int | None,
+) -> dict[str, Any]:
+    return {
+        "index": index,
+        "opcode": name,
+        "operands": [
+            {"type": VALUE_TYPE_NAMES.get(kind, str(kind)), "value": value}
+            for kind, value in operands
+        ],
+        "literals": [
+            value for kind, value in operands if kind != VALUE_IDENTIFIER
+        ],
+        "line": line,
+    }
+
+
 def _parse_instructions(
-    r: _Reader, strings: list[str], count: int
-) -> tuple[int, list[str]]:
+    r: _Reader,
+    strings: list[str],
+    count: int,
+    *,
+    include_instructions: bool = False,
+    instruction_lines: list[int] | None = None,
+) -> tuple[int, list[str], list[dict[str, Any]] | None]:
     calls: list[str] = []
-    for _ in range(count):
+    instructions: list[dict[str, Any]] | None = [] if include_instructions else None
+    for index in range(count):
         opcode = r.u8()
         spec = OPCODES.get(opcode)
         if spec is None:
@@ -178,6 +213,12 @@ def _parse_instructions(
             if extra_count < 0 or extra_count > 100_000:
                 raise PexError(f"call instruction argument count {extra_count} is unreasonable")
             operands.extend(_read_value(r, strings) for _ in range(extra_count))
+        if instructions is not None:
+            line: int | None = None
+            if instruction_lines is not None and index < len(instruction_lines):
+                raw_line = instruction_lines[index]
+                line = raw_line if raw_line > 0 else None
+            instructions.append(_instruction_json(name, operands, index, line))
         if name == "callmethod" and operands:
             target = _operand_name(operands[0])
             if target:
@@ -193,14 +234,20 @@ def _parse_instructions(
                 calls.append(
                     f"{script_name}.{function_name}" if script_name else function_name
                 )
-    return count, calls
+    return count, calls, instructions
 
 
 def _read_type_name(r: _Reader, strings: list[str]) -> str:
     return _string(strings, r.u16())
 
 
-def _parse_function(r: _Reader, strings: list[str]) -> dict:
+def _parse_function(
+    r: _Reader,
+    strings: list[str],
+    *,
+    include_instructions: bool = False,
+    instruction_lines: list[int] | None = None,
+) -> dict:
     return_type = _read_type_name(r, strings)
     doc = _string(strings, r.u16())
     user_flags = r.u32()
@@ -222,7 +269,13 @@ def _parse_function(r: _Reader, strings: list[str]) -> dict:
         local_type = _read_type_name(r, strings)
         locals_.append({"name": local_name, "type": local_type})
     num_instructions = r.u16()
-    _, calls = _parse_instructions(r, strings, num_instructions)
+    _, calls, instructions = _parse_instructions(
+        r,
+        strings,
+        num_instructions,
+        include_instructions=include_instructions,
+        instruction_lines=instruction_lines,
+    )
     out: dict[str, Any] = {
         "returnType": return_type,
         "params": params,
@@ -231,6 +284,8 @@ def _parse_function(r: _Reader, strings: list[str]) -> dict:
         "instructionCount": num_instructions,
         "calls": calls,
     }
+    if instructions is not None:
+        out["instructions"] = instructions
     if doc:
         out["doc"] = doc
     if user_flags:
@@ -238,7 +293,14 @@ def _parse_function(r: _Reader, strings: list[str]) -> dict:
     return out
 
 
-def _parse_object(data: bytes, name: str, strings: list[str]) -> dict:
+def _parse_object(
+    data: bytes,
+    name: str,
+    strings: list[str],
+    *,
+    debug_lines: dict[tuple[str, str, str], list[int]] | None = None,
+    include_instructions: bool = False,
+) -> dict:
     r = _Reader(data)
     parent = _string(strings, r.u16())
     doc = _string(strings, r.u16())
@@ -298,7 +360,17 @@ def _parse_object(data: bytes, name: str, strings: list[str]) -> dict:
             raise PexError(f"function count {num_functions} is unreasonable")
         for _ in range(num_functions):
             function_name = _string(strings, r.u16())
-            body = _parse_function(r, strings)
+            function_lines = (
+                debug_lines.get((name, state_name, function_name))
+                if debug_lines is not None
+                else None
+            )
+            body = _parse_function(
+                r,
+                strings,
+                include_instructions=include_instructions,
+                instruction_lines=function_lines,
+            )
             body["name"] = function_name
             body["state"] = state_name
             functions.append(body)
@@ -322,8 +394,13 @@ def _parse_object(data: bytes, name: str, strings: list[str]) -> dict:
     return out
 
 
-def parse_pex(data: bytes) -> dict:
-    """Parse a Skyrim PEX file into a compact JSON-ready dictionary."""
+def parse_pex(data: bytes, *, include_instructions: bool = False) -> dict:
+    """Parse a Skyrim PEX file into a compact JSON-ready dictionary.
+
+    Set include_instructions=True to add an ``instructions`` list to every
+    function. Each instruction has index, opcode, typed operands, literals, and
+    the debug source line (or None) when the file has debug line info.
+    """
     r = _Reader(data)
     if len(data) < 16:
         raise PexError("Data is too small to be a PEX file.")
@@ -349,7 +426,7 @@ def parse_pex(data: bytes) -> dict:
 
     has_debug = r.u8()
     debug_modified = None
-    debug_lines: dict[tuple[str, str, str], tuple[int, int]] = {}
+    debug_lines: dict[tuple[str, str, str], list[int]] = {}
     if has_debug:
         debug_modified = r.u64()
         function_count = r.u16()
@@ -361,18 +438,15 @@ def parse_pex(data: bytes) -> dict:
             function_name = _string(strings, r.u16())
             r.u8()  # function type
             instruction_count = r.u16()
-            first_line = None
-            last_line = None
-            for _ in range(instruction_count):
-                line = r.u16()
-                if line:
-                    if first_line is None:
-                        first_line = line
-                    last_line = line
-            if first_line is not None and last_line is not None:
+            if instruction_count > 100_000:
+                raise PexError(
+                    f"debug instruction count {instruction_count} for {function_name} is unreasonable"
+                )
+            lines = [r.u16() for _ in range(instruction_count)]
+            if any(lines):
                 debug_lines.setdefault(
                     (object_name, state_name, function_name),
-                    (first_line, last_line),
+                    lines,
                 )
 
     flag_count = r.u16()
@@ -404,7 +478,15 @@ def parse_pex(data: bytes) -> dict:
                 raise PexError(
                     f"object {name} has invalid size {size_be}; the file is corrupt or uses an unsupported layout"
                 )
-        objects.append(_parse_object(payload, name, strings))
+        objects.append(
+            _parse_object(
+                payload,
+                name,
+                strings,
+                debug_lines=debug_lines,
+                include_instructions=include_instructions,
+            )
+        )
 
     if r.remaining() != 0:
         raise PexError(f"{r.remaining()} unparsed bytes remain after the object table")
@@ -421,7 +503,10 @@ def parse_pex(data: bytes) -> dict:
         for function in obj["functions"]:
             lines = debug_lines.get((obj_name, function["state"], function["name"]))
             if lines is not None:
-                function["lines"] = [lines[0], lines[1]]
+                first = next((line for line in lines if line), None)
+                last = next((line for line in reversed(lines) if line), None)
+                if first is not None and last is not None:
+                    function["lines"] = [first, last]
 
     out_format: dict[str, Any] = {
         "major": major,
