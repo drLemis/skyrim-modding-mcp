@@ -56,6 +56,7 @@ NIF_CACHE_PREFIX = "nif:v2:"
 from .references import bounds_file_path, scan_plugin_references
 from . import script_graph
 from .vmad import VmadError, format_vmad, parse_vmad
+from .suggestions import closest_matches, closest_path_matches
 
 MAX_PLUGIN_HANDLES = 4
 MAX_MEM_FIELDS = 64
@@ -65,6 +66,10 @@ MAX_FIELD_CHARS_DEFAULT = 16000
 
 class EngineError(Exception):
     """User-facing error that tools return as structured text."""
+
+    def __init__(self, message: str, suggestions: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.suggestions: list[str] = list(suggestions or [])
 
 
 def _round_float(value: float) -> float | str:
@@ -849,9 +854,11 @@ class Engine:
                 origin = plugin_key(plugin_arg)
                 object_id = fid & 0xFFFFFF
                 if origin not in rows:
+                    names = [str(row["display_name"]) for row in rows.values()]
                     raise EngineError(
                         f"Plugin '{plugin_arg}' is not in the active load order. "
-                        "Call skyrim_load_order to list active plugins."
+                        "Call skyrim_load_order to list active plugins.",
+                        suggestions=closest_matches(str(plugin_arg), names, 5),
                     )
             else:
                 high = (fid >> 24) & 0xFF
@@ -923,20 +930,23 @@ class Engine:
                     "object_id": int(hit["object_id"]),
                     "record": record,
                 }
-        like = f"%{_escape_like(text)}%"
-        suggestions = conn.execute(
-            "SELECT DISTINCT editor_id FROM records WHERE editor_id LIKE ? ESCAPE '\\' "
-            "ORDER BY LENGTH(editor_id), editor_id LIMIT 5",
-            (like,),
-        ).fetchall()
+        candidate_sql = (
+            "SELECT DISTINCT editor_id FROM records WHERE editor_id IS NOT NULL"
+        )
+        candidate_params: list[Any] = []
+        if plugin_filter:
+            candidate_sql += " AND (origin = ? OR plugin = ?)"
+            candidate_params.extend([plugin_filter, plugin_filter])
+        candidate_rows = conn.execute(candidate_sql, candidate_params).fetchall()
+        suggestions = closest_matches(
+            text, (str(row["editor_id"]) for row in candidate_rows), 5
+        )
         error = (
             f"No record has EditorID '{text}' in the active index. EditorIDs are "
             "case-sensitive in display only; check the spelling or use skyrim_find_records "
             "for partial matches."
         )
-        exc = EngineError(error)
-        exc.suggestions = [str(row["editor_id"]) for row in suggestions]  # type: ignore[attr-defined]
-        raise exc
+        raise EngineError(error, suggestions=suggestions)
 
     def _summary_from_record(
         self, match: str, origin: str, object_id: int, record: dict, rows: dict[str, dict]
@@ -1044,8 +1054,15 @@ class Engine:
             "SELECT display_name, path FROM plugins WHERE name = ?", (name_key,)
         ).fetchone()
         if row is None:
+            names = [
+                str(item["display_name"])
+                for item in self._db().conn.execute(
+                    "SELECT display_name FROM plugins ORDER BY load_index"
+                )
+            ]
             raise EngineError(
-                f"Plugin {name_key} is not indexed. Call skyrim_status to check indexing."
+                f"Plugin {name_key} is not indexed. Call skyrim_status to check indexing.",
+                suggestions=closest_matches(name_key, names, 5),
             )
         path = Path(str(row["path"]))
         if not path.is_file():
@@ -1441,6 +1458,19 @@ class Engine:
 
     # ----------------------------------------------------------------- search
 
+    def gamesetting(
+        self,
+        query: str | None = None,
+        plugin: str | None = None,
+        value_type: str | None = None,
+        limit: int = 25,
+    ) -> dict:
+        from .gamesetting import search_gamesettings
+
+        return search_gamesettings(
+            self, query=query, plugin=plugin, value_type=value_type, limit=limit
+        )
+
     def find_records(
         self,
         query: str | None = None,
@@ -1609,12 +1639,10 @@ class Engine:
                 out["requestedPath"] = requested
             if not out["found"]:
                 basename = parts[-1]
-                suggestions = conn.execute(
-                    "SELECT DISTINCT path FROM entries WHERE path LIKE ? ESCAPE '\\' "
-                    "ORDER BY path LIMIT 6",
-                    (f"%{_escape_like(basename)}",),
-                ).fetchall()
-                out["suggestions"] = [str(row["path"]) for row in suggestions]
+                path_rows = conn.execute("SELECT DISTINCT path FROM entries").fetchall()
+                out["suggestions"] = closest_path_matches(
+                    basename, (str(row["path"]) for row in path_rows), 5
+                )
             return out
 
     def asset_extract(
@@ -1674,9 +1702,18 @@ class Engine:
                         break
                 if chosen is None:
                     available = [str(row["archive_display"]) for row in raw_rows]
+                    archive_rows = conn.execute(
+                        "SELECT display_name FROM archives ORDER BY display_name"
+                    ).fetchall()
+                    archive_suggestions = closest_matches(
+                        str(archive),
+                        (str(row["display_name"]) for row in archive_rows),
+                        5,
+                    )
                     raise EngineError(
                         f"Archive '{archive}' does not contain {norm}. "
-                        f"Available matches: {available or 'none'}."
+                        f"Available matches: {available or 'none'}.",
+                        suggestions=archive_suggestions,
                     )
             elif not raw_rows:
                 chosen = None
@@ -1692,8 +1729,12 @@ class Engine:
                         "size": int(loose_candidate.stat().st_size),
                         **alias_keys,
                     }
+                path_rows = conn.execute("SELECT DISTINCT path FROM entries").fetchall()
                 raise EngineError(
-                    f"Asset not found as a loose file or in indexed archives: {norm}"
+                    f"Asset not found as a loose file or in indexed archives: {norm}",
+                    suggestions=closest_path_matches(
+                        norm, (str(row["path"]) for row in path_rows), 5
+                    ),
                 )
 
             if loose_candidate is not None and not archive:
@@ -1927,18 +1968,30 @@ class Engine:
                     break
             if chosen_row is None:
                 available = [str(row["archive_display"]) for row in rows]
+                archive_rows = conn.execute(
+                    "SELECT display_name FROM archives ORDER BY display_name"
+                ).fetchall()
                 raise EngineError(
                     f"Archive '{archive}' does not contain {norm}. "
-                    f"Available matches: {available or 'none'}."
+                    f"Available matches: {available or 'none'}.",
+                    suggestions=closest_matches(
+                        str(archive),
+                        (str(row["display_name"]) for row in archive_rows),
+                        5,
+                    ),
                 )
         elif loose_exists:
             chosen_loose = True
         elif rows:
             chosen_row = dict(rows[0])
         else:
+            path_rows = conn.execute("SELECT DISTINCT path FROM entries").fetchall()
             raise EngineError(
                 f"NIF asset not found as a loose file or in indexed archives: {norm}. "
-                "Use skyrim_asset_resolve to check the path."
+                "Use skyrim_asset_resolve to check the path.",
+                suggestions=closest_path_matches(
+                    norm, (str(row["path"]) for row in path_rows), 5
+                ),
             )
 
         cache_prefix = f"{NIF_CACHE_PREFIX}scene:" if scene else NIF_CACHE_PREFIX
@@ -2187,11 +2240,10 @@ class Engine:
                         for block in all_shapes
                         if block.get("data", {}).get("name")
                     ]
-                    exc = EngineError(
-                        f"No geometry shape name contains '{shape}' in {resolved_path}."
+                    raise EngineError(
+                        f"No geometry shape name contains '{shape}' in {resolved_path}.",
+                        suggestions=closest_matches(str(shape), names, 5),
                     )
-                    exc.suggestions = names[:12]  # type: ignore[attr-defined]
-                    raise exc
             else:
                 selected = all_shapes
 
@@ -2398,9 +2450,17 @@ class Engine:
                 ]
                 if not filtered:
                     available = sorted({str(row["source_display"]) for row in rows})
+                    archive_rows = conn.execute(
+                        "SELECT display_name FROM archives ORDER BY display_name"
+                    ).fetchall()
                     raise EngineError(
                         f"Archive '{archive}' does not provide script '{text}'. "
-                        f"Available sources: {available or 'none'}."
+                        f"Available sources: {available or 'none'}.",
+                        suggestions=closest_matches(
+                            str(archive),
+                            (str(row["display_name"]) for row in archive_rows),
+                            5,
+                        ),
                     )
                 rows = filtered
             if not rows:
@@ -2410,18 +2470,17 @@ class Engine:
                         "The compiled script index is empty. The index may still be building; "
                         "call skyrim_status to check indexing."
                     )
-                like = f"%{_escape_like(name_key)}%"
-                suggestions = conn.execute(
-                    "SELECT DISTINCT script_name FROM pex_scripts WHERE script_name LIKE ? ESCAPE '\\' "
-                    "ORDER BY LENGTH(script_name), script_name LIMIT 6",
-                    (like,),
+                script_rows = conn.execute(
+                    "SELECT DISTINCT script_name FROM pex_scripts"
                 ).fetchall()
-                exc = EngineError(
-                    f"No compiled script named '{text}' is indexed. "
-                    "Pass a script name such as Quest or a path such as source\\scripts\\quest.psc."
+                suggestions = closest_matches(
+                    name_key, (str(row["script_name"]) for row in script_rows), 5
                 )
-                exc.suggestions = [str(row["script_name"]) for row in suggestions]  # type: ignore[attr-defined]
-                raise exc
+                raise EngineError(
+                    f"No compiled script named '{text}' is indexed. "
+                    "Pass a script name such as Quest or a path such as source\\scripts\\quest.psc.",
+                    suggestions=suggestions,
+                )
 
             row = self._pick_pex_row(rows)
             script_id = int(row["id"])
@@ -2703,18 +2762,19 @@ class Engine:
                         "No loose .psc source files are indexed under the Data folder. "
                         "Compiled PEX metadata tools still work; source text needs loose .psc files."
                     )
-                term = _script_name_key(str(path or script or ""))
-                suggestions = conn.execute(
-                    "SELECT DISTINCT display_path FROM psc_sources WHERE file_name LIKE ? ESCAPE '\\' "
-                    "ORDER BY LENGTH(display_path), display_path LIMIT 6",
-                    (f"%{_escape_like(term)}%",),
+                source_rows = conn.execute(
+                    "SELECT DISTINCT display_path FROM psc_sources"
                 ).fetchall()
-                exc = EngineError(
-                    f"No loose .psc source file matches '{path or script}'. "
-                    "Pass a script file name such as Quest or a path such as source\\scripts\\quest.psc."
+                suggestions = closest_path_matches(
+                    str(path or script or ""),
+                    (str(item["display_path"]) for item in source_rows),
+                    5,
                 )
-                exc.suggestions = [str(item["display_path"]) for item in suggestions]  # type: ignore[attr-defined]
-                raise exc
+                raise EngineError(
+                    f"No loose .psc source file matches '{path or script}'. "
+                    "Pass a script file name such as Quest or a path such as source\\scripts\\quest.psc.",
+                    suggestions=suggestions,
+                )
 
             row = rows[0]
             content = str(row["content"])
