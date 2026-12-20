@@ -3183,3 +3183,17 @@ class Engine:
             plugin=plugin,
             reference_plugin=reference_plugin,
         )
+
+    # -------------------------------------------------------- conflict finder
+
+    def find_conflicts(
+        self,
+        plugin: str | None = None,
+        signature: str | None = None,
+        limit: int = 25,
+    ) -> dict:
+        from .conflicts import find_engine_conflicts
+
+        return find_engine_conflicts(
+            self, plugin=plugin, signature=signature, limit=limit
+        )
