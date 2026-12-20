@@ -482,6 +482,11 @@ def skyrim_find_references(
     )
 
 
+from .tool_modules import register_all as _register_tool_modules
+
+_register_tool_modules(mcp, _call, READ_ONLY, MUTATES)
+
+
 def main() -> None:
     mcp.run()
 
