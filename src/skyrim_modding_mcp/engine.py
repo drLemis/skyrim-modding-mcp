@@ -1525,6 +1525,11 @@ class Engine:
             self, query=query, plugin=plugin, value_type=value_type, limit=limit
         )
 
+    def quest_info(self, query: Any, plugin: str | None = None) -> dict:
+        from .quest_info import quest_info
+
+        return quest_info(self, query, plugin=plugin)
+
     def find_records(
         self,
         query: str | None = None,
