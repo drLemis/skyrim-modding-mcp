@@ -1203,7 +1203,7 @@ class Engine:
                 out["hint"] = "This record has no VMAD subrecord."
                 return out
             try:
-                parsed = parse_vmad(raw)
+                parsed = parse_vmad(raw, record_type=str(record["signature"]))
             except VmadError as exc:
                 raise EngineError(
                     f"Cannot decode VMAD for {record['editor_id'] or query}: {exc}"
@@ -1247,6 +1247,10 @@ class Engine:
             out["objectFormat"] = formatted["objectFormat"]
             out["scriptCount"] = formatted["scriptCount"]
             out["scripts"] = formatted["scripts"]
+            for key, value in formatted.items():
+                if key in ("version", "objectFormat", "scriptCount", "scripts"):
+                    continue
+                out[key] = value
             return out
 
     def _decode_fields(self, winner: dict) -> tuple[list[dict] | None, str | None]:
