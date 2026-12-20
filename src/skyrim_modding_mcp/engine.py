@@ -2082,7 +2082,34 @@ class Engine:
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
             data_dir = Path(self.cfg.data_dir or "")
-            file_path = data_dir.joinpath(*parts)
+            file_path = data_dir
+            for index, part in enumerate(parts):
+                want_file = index == len(parts) - 1
+                candidate = file_path / part
+                found = candidate.is_file() if want_file else candidate.is_dir()
+                if not found:
+                    try:
+                        match = next(
+                            (
+                                child
+                                for child in file_path.iterdir()
+                                if child.name.lower() == part.lower()
+                                and (
+                                    child.is_file()
+                                    if want_file
+                                    else child.is_dir()
+                                )
+                            ),
+                            None,
+                        )
+                    except OSError:
+                        match = None
+                    if match is not None:
+                        candidate = match
+                        found = True
+                file_path = candidate
+                if not found:
+                    break
             if not file_path.is_file():
                 raise EngineError(f"Loose PEX file is missing: {file_path}")
             try:
