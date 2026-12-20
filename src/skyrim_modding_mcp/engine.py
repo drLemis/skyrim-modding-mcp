@@ -3522,6 +3522,38 @@ class Engine:
             self, query, plugin=plugin, kind=kind, limit=limit
         )
 
+    def cell_info(
+        self,
+        query: Any,
+        plugin: str | None = None,
+    ) -> dict:
+        from .cell_details import cell_info_engine
+
+        return cell_info_engine(self, query, plugin=plugin)
+
+    def cell_refs(
+        self,
+        query: Any,
+        plugin: str | None = None,
+        signature: str | None = None,
+        name: str | None = None,
+        base: str | None = None,
+        base_object: str | None = None,
+        limit: int = 100,
+    ) -> dict:
+        from .cell_details import cell_refs_engine
+
+        return cell_refs_engine(
+            self,
+            query,
+            plugin=plugin,
+            signature=signature,
+            name=name,
+            base=base,
+            base_object=base_object,
+            limit=limit,
+        )
+
     # -------------------------------------------------------- conflict finder
 
     def find_conflicts(
