@@ -29,6 +29,7 @@ from .config import (
     resolve_install,
     validate_load_order_mode,
 )
+from .assets import AssetError, AssetNotFound, find_asset_source, read_asset
 from .ids import (
     archive_key,
     hex24,
@@ -43,11 +44,13 @@ from .index import PLACED_SIGS, Progress, Store, reconcile_index
 from .index_features import FeatureError, feature_cache_status
 from .index_features import ensure_feature_cache as _ensure_feature_cache
 from .loadorder import OrderEntry, auto_mode_warnings, build_load_order
+from .models import model_asset_path, model_pattern_matches, normalize_model_pattern
 from .nif import GEOMETRY_BLOCK_TYPES, NifError, parse_nif
 from .nif import build_scene as build_nif_scene
 from .nif import enrich_block as enrich_nif_block
 from .nif import find_blocks as find_nif_blocks
 from .nif import summarize as summarize_nif
+from .textures import DdsError, parse_dds
 
 NIF_CACHE_PREFIX = "nif:v2:"
 from .references import bounds_file_path, scan_plugin_references
@@ -134,10 +137,7 @@ def fields_to_json(named_fields: Any) -> list[dict]:
 
 def _model_asset_path(model: str) -> str:
     """Return the Data-relative meshes asset path for a record model path."""
-    norm = normalize_asset_path(str(model))
-    if norm.startswith("meshes/"):
-        return norm
-    return "meshes/" + norm
+    return model_asset_path(model)
 
 
 def _subrecord_preview(raw: bytes, text_limit: int = 256, hex_limit: int = 32) -> dict:
@@ -1741,6 +1741,127 @@ class Engine:
                 "cached": cached,
                 **alias_keys,
             }
+
+    def find_by_model(
+        self,
+        pattern: str,
+        plugin: str | None = None,
+        signature: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            raw_pattern = str(pattern).strip()
+            if not raw_pattern:
+                raise EngineError("Model pattern is empty.")
+            pat = normalize_model_pattern(raw_pattern)
+            if not pat:
+                raise EngineError("Model pattern is empty.")
+            cap = max(1, min(int(limit), 200))
+            where = ["r.model_path IS NOT NULL", "r.model_path != ''"]
+            params: list[Any] = []
+            sig = str(signature).strip().upper() if signature else ""
+            if sig:
+                where.append("r.signature = ?")
+                params.append(sig)
+            if plugin:
+                key = plugin_key(plugin)
+                where.append("(r.plugin = ? OR r.origin = ?)")
+                params.extend([key, key])
+            sql = (
+                "SELECT r.origin, r.object_id, r.signature, r.editor_id, r.model_path, "
+                "p.display_name AS plugin_display, p.load_index FROM records r "
+                "JOIN plugins p ON p.name = r.plugin WHERE "
+                + " AND ".join(where)
+                + " ORDER BY p.load_index DESC, r.object_id, r.plugin"
+            )
+            conn = self._db().conn
+            cursor = conn.execute(sql, params)
+            rows = self._plugin_rows()
+            data_dir = Path(self.cfg.data_dir or "")
+            results: list[dict] = []
+            seen: set[tuple[str, int]] = set()
+            truncated = False
+            for row in cursor:
+                identity = (str(row["origin"]), int(row["object_id"]))
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                model = str(row["model_path"])
+                if not model_pattern_matches(pat, model):
+                    continue
+                if len(results) >= cap:
+                    truncated = True
+                    break
+                asset_path = _model_asset_path(model)
+                item: dict[str, Any] = {
+                    "refId": self._format_refid(identity[0], identity[1], rows),
+                    "objectId": hex24(identity[1]),
+                    "signature": str(row["signature"]),
+                    "editorId": row["editor_id"],
+                    "model": model,
+                    "modelAssetPath": asset_path,
+                    "winningPlugin": str(row["plugin_display"]),
+                    "asset": find_asset_source(data_dir, conn, asset_path),
+                }
+                definition = self._display_name(identity[0])
+                if definition != item["winningPlugin"]:
+                    item["definitionPlugin"] = definition
+                results.append(item)
+            return {
+                "ok": True,
+                "pattern": pat,
+                "count": len(results),
+                "truncated": truncated,
+                "results": results,
+            }
+
+    def texture_info(self, path: str, archive: str | None = None) -> dict:
+        with self.lock:
+            self._require_configured()
+            requested = normalize_asset_path(path)
+            try:
+                safe_relative_parts(requested)
+            except ValueError as exc:
+                raise EngineError(str(exc)) from exc
+            if not requested.endswith(".dds"):
+                raise EngineError(f"Path is not a .dds texture: {requested}")
+            data_dir = Path(self.cfg.data_dir or "")
+            conn = self._db().conn
+            try:
+                data, source, resolved_path, requested_path = read_asset(
+                    data_dir,
+                    conn,
+                    requested,
+                    archive=archive,
+                    alias_meshes=False,
+                )
+            except AssetNotFound as exc:
+                basename = requested.rsplit("/", 1)[-1]
+                suggestions = conn.execute(
+                    "SELECT DISTINCT path FROM entries WHERE path LIKE ? ESCAPE '\\' "
+                    "ORDER BY path LIMIT 6",
+                    (f"%{_escape_like(basename)}",),
+                ).fetchall()
+                error = EngineError(str(exc))
+                if suggestions:
+                    error.suggestions = [str(row["path"]) for row in suggestions]  # type: ignore[attr-defined]
+                raise error from exc
+            except AssetError as exc:
+                raise EngineError(str(exc)) from exc
+            try:
+                info = parse_dds(data)
+            except DdsError as exc:
+                raise EngineError(f"Cannot decode {resolved_path}: {exc}") from exc
+            out: dict[str, Any] = {
+                "ok": True,
+                "path": resolved_path,
+                "source": source,
+            }
+            if requested_path is not None:
+                out["requestedPath"] = requested_path
+            out.update(info)
+            return out
 
     # ------------------------------------------------------------------- nif
 
