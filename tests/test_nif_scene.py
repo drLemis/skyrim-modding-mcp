@@ -329,7 +329,7 @@ def test_engine_nif_scene_accepts_loose_data_relative_path(
     data = game_dir / "Data"
     data.mkdir(parents=True)
     (data / "Skyrim.esm").write_bytes(b"TES4")
-    model = data / "Meshes" / "Test" / "Scene.nif"
+    model = data / "meshes" / "test" / "scene.nif"
     model.parent.mkdir(parents=True)
     model.write_bytes(_scene_nif())
 
