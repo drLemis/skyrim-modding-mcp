@@ -51,15 +51,22 @@ from .index_features import FeatureError, feature_cache_status
 from .index_features import ensure_feature_cache as _ensure_feature_cache
 from .loadorder import OrderEntry, auto_mode_warnings, build_load_order
 from .models import model_asset_path, model_pattern_matches, normalize_model_pattern
-from .nif import GEOMETRY_BLOCK_TYPES, NifError, parse_nif
+from .nif import (
+    DEFAULT_MAX_SKIN_BONES,
+    DEFAULT_MAX_SKIN_PARTITIONS,
+    GEOMETRY_BLOCK_TYPES,
+    NifError,
+    parse_nif,
+)
 from .pex import PexError
 from .nif import build_scene as build_nif_scene
 from .nif import enrich_block as enrich_nif_block
 from .nif import find_blocks as find_nif_blocks
+from .nif import resolve_skin_info as resolve_nif_skin_info
 from .nif import summarize as summarize_nif
 from .textures import DdsError, parse_dds
 
-NIF_CACHE_PREFIX = "nif:v2:"
+NIF_CACHE_PREFIX = "nif:v3:"
 NIF_SCENE_CACHE_VERSION = "scene-collision-1"
 from .references import bounds_file_path, scan_plugin_references
 from . import script_graph
@@ -70,6 +77,35 @@ MAX_PLUGIN_HANDLES = 4
 MAX_MEM_FIELDS = 64
 MAX_MEM_NIFS = 16
 MAX_FIELD_CHARS_DEFAULT = 16000
+
+
+def _trim_skin_partition_arrays(skin_info: dict[str, Any]) -> bool:
+    """Halve oversized skin partition arrays for the response budget."""
+    changed = False
+    partitions = skin_info.get("partitions")
+    if not isinstance(partitions, list):
+        return False
+    for partition in partitions:
+        if not isinstance(partition, dict):
+            continue
+        for key in ("vertexMap", "vertexWeights", "boneIndices"):
+            value = partition.get(key)
+            if isinstance(value, list) and len(value) > 1:
+                partition[key] = value[: max(1, len(value) // 2)]
+                partition["verticesTruncated"] = True
+                changed = True
+        for key, flag in (
+            ("triangles", "trianglesTruncated"),
+            ("strips", "trianglesTruncated"),
+        ):
+            value = partition.get(key)
+            if isinstance(value, list) and len(value) > 1:
+                partition[key] = value[: max(1, len(value) // 2)]
+                partition[flag] = True
+                changed = True
+    if changed:
+        skin_info["truncated"] = True
+    return changed
 
 
 class EngineError(Exception):
@@ -1203,7 +1239,7 @@ class Engine:
                 out["hint"] = "This record has no VMAD subrecord."
                 return out
             try:
-                parsed = parse_vmad(raw)
+                parsed = parse_vmad(raw, record_type=str(record["signature"]))
             except VmadError as exc:
                 raise EngineError(
                     f"Cannot decode VMAD for {record['editor_id'] or query}: {exc}"
@@ -1247,6 +1283,10 @@ class Engine:
             out["objectFormat"] = formatted["objectFormat"]
             out["scriptCount"] = formatted["scriptCount"]
             out["scripts"] = formatted["scripts"]
+            for key, value in formatted.items():
+                if key in ("version", "objectFormat", "scriptCount", "scripts"):
+                    continue
+                out[key] = value
             return out
 
     def _decode_fields(self, winner: dict) -> tuple[list[dict] | None, str | None]:
@@ -2120,13 +2160,17 @@ class Engine:
         self,
         path: str,
         archive: str | None = None,
+        max_bones: int = DEFAULT_MAX_SKIN_BONES,
+        max_partitions: int = DEFAULT_MAX_SKIN_PARTITIONS,
     ) -> dict:
         with self.lock:
             self._require_configured()
             parsed, source, resolved_path, requested_path = self._load_nif(
                 path, archive, scene=True
             )
-            scene = build_nif_scene(parsed)
+            scene = build_nif_scene(
+                parsed, max_bones=max_bones, max_partitions=max_partitions
+            )
             collision = scene.get(
                 "collision",
                 {"objects": [], "bodies": [], "shapes": [], "unsupported": []},
@@ -2198,6 +2242,8 @@ class Engine:
         max_triangles: int = 1024,
         max_chars: int = MAX_FIELD_CHARS_DEFAULT,
         archive: str | None = None,
+        max_bones: int = DEFAULT_MAX_SKIN_BONES,
+        max_partitions: int = DEFAULT_MAX_SKIN_PARTITIONS,
     ) -> dict:
         with self.lock:
             self._require_configured()
@@ -2274,6 +2320,8 @@ class Engine:
             shape_cap = max(1, min(int(limit), 100))
             vertex_cap = max(1, min(int(max_vertices), 50000))
             triangle_cap = max(1, min(int(max_triangles), 100000))
+            bone_cap = max(1, min(int(max_bones), 4096))
+            partition_cap = max(1, min(int(max_partitions), 1024))
             budget = max(1000, min(int(max_chars), 60000))
             by_index = {int(block["index"]): block for block in parsed_blocks}
             vertex_keys = (
@@ -2292,12 +2340,29 @@ class Engine:
                 if len(results) >= shape_cap:
                     break
                 view = enrich_nif_block(parsed, block, by_index)
+                skin_info = resolve_nif_skin_info(
+                    parsed,
+                    block.get("data", {}),
+                    max_bones=bone_cap,
+                    max_partitions=partition_cap,
+                    max_vertices=vertex_cap,
+                    max_triangles=triangle_cap,
+                    include_partition_data="skin" in want,
+                    by_index=by_index,
+                )
+                has_skin = bool(skin_info.get("hasSkin"))
+                view["hasSkin"] = has_skin
+                view["skin"] = skin_info if has_skin else None
                 vertices_truncated = False
                 for key in vertex_keys:
                     value = view.get(key)
                     if isinstance(value, list) and len(value) > vertex_cap:
                         view[key] = value[:vertex_cap]
                         vertices_truncated = True
+                if vertices_truncated and any(
+                    key in view for key in ("skinWeights", "skinBones")
+                ):
+                    view["skinTruncated"] = True
                 triangles_truncated = False
                 triangle_value = view.get("triangles")
                 if (
@@ -2310,6 +2375,11 @@ class Engine:
                     view["verticesTruncated"] = True
                 if triangles_truncated:
                     view["trianglesTruncated"] = True
+                if has_skin:
+                    if skin_info.get("bonesTruncated"):
+                        view["bonesTruncated"] = True
+                    if skin_info.get("truncated"):
+                        view["skinTruncated"] = True
                 piece = len(json.dumps(view, ensure_ascii=False))
                 if piece > budget:
                     for _ in range(24):
@@ -2323,7 +2393,12 @@ class Engine:
                                     view["trianglesTruncated"] = True
                                 else:
                                     view["verticesTruncated"] = True
+                                    if key in ("skinWeights", "skinBones"):
+                                        view["skinTruncated"] = True
                                 changed = True
+                        if has_skin and _trim_skin_partition_arrays(skin_info):
+                            view["skinTruncated"] = True
+                            changed = True
                         piece = len(json.dumps(view, ensure_ascii=False))
                         if piece <= budget or not changed:
                             break
