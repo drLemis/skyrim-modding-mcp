@@ -1210,6 +1210,12 @@ class Engine:
                     }
         return self._resolve_identity(query, plugin)
 
+    def scene_info(self, query: Any, plugin: str | None = None) -> dict:
+        """Return a structured summary view of one SCEN record."""
+        from .scene_info import scene_info
+
+        return scene_info(self, query, plugin=plugin)
+
     def vmad(self, query: Any, plugin: str | None = None) -> dict:
         """Decode attached Papyrus scripts and properties from a record VMAD."""
         with self.lock:
