@@ -49,6 +49,7 @@ from .nif import summarize as summarize_nif
 
 NIF_CACHE_PREFIX = "nif:v2:"
 from .references import bounds_file_path, scan_plugin_references
+from . import script_graph
 
 MAX_PLUGIN_HANDLES = 4
 MAX_MEM_FIELDS = 64
@@ -2020,6 +2021,52 @@ class Engine:
 
     def _pick_pex_row(self, rows: list[dict]) -> dict:
         return self._sort_pex_rows(rows)[0]
+
+    def _raise_script_graph_error(self, exc: script_graph.ScriptGraphError) -> None:
+        error = EngineError(str(exc))
+        if exc.suggestions:
+            error.suggestions = exc.suggestions  # type: ignore[attr-defined]
+        raise error from exc
+
+    def script_callers(
+        self,
+        function: str | None = None,
+        event: str | None = None,
+        parent: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            try:
+                return script_graph.find_callers(
+                    self._db().conn,
+                    function=function,
+                    event=event,
+                    parent=parent,
+                    limit=limit,
+                    pick_row=self._pick_pex_row,
+                )
+            except script_graph.ScriptGraphError as exc:
+                self._raise_script_graph_error(exc)
+
+    def script_call_graph(
+        self,
+        script: str | None = None,
+        function: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        with self.lock:
+            self._require_configured()
+            try:
+                return script_graph.call_graph(
+                    self._db().conn,
+                    script=script,
+                    function=function,
+                    limit=limit,
+                    pick_row=self._pick_pex_row,
+                )
+            except script_graph.ScriptGraphError as exc:
+                self._raise_script_graph_error(exc)
 
     def script_info(
         self,
