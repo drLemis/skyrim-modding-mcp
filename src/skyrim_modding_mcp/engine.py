@@ -3432,6 +3432,21 @@ class Engine:
             reference_plugin=reference_plugin,
         )
 
+    # ------------------------------------------------------------ cell placement
+
+    def where_is(
+        self,
+        query: Any,
+        plugin: str | None = None,
+        kind: str | None = None,
+        limit: int = 50,
+    ) -> dict:
+        from .cells import where_is_engine
+
+        return where_is_engine(
+            self, query, plugin=plugin, kind=kind, limit=limit
+        )
+
     # -------------------------------------------------------- conflict finder
 
     def find_conflicts(
