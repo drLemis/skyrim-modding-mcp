@@ -1,8 +1,17 @@
 # skyrim-modding-mcp
 
-An MCP server that answers Skyrim Special Edition object-data questions from a local SQLite index.
-It resolves console RefIDs, decodes named plugin record fields, and finds or extracts BSA entries by path.
-It returns compact JSON. It never puts archive or plugin bytes into the agent context.
+<!-- mcp-name: io.github.drLemis/skyrim-modding-mcp -->
+
+An MCP server for Skyrim Special Edition mod development.
+It answers questions from a local SQLite index and returns compact JSON, so agents do not parse binary plugin, archive, mesh, or script bytes in the conversation.
+
+Coverage:
+- Plugin records, FormIDs, EditorIDs, load order, and reverse references.
+- BSA/BA2 archive entries and loose assets.
+- NIF meshes: materials, shaders, controllers, geometry bounds, and raw vertices and triangles.
+- Papyrus scripts: compiled PEX metadata and loose PSC source text.
+
+Links: [GitHub](https://github.com/drLemis/skyrim-modding-mcp) | [Issues](https://github.com/drLemis/skyrim-modding-mcp/issues)
 
 ## Why
 
@@ -13,32 +22,56 @@ Agent calls become small indexed lookups.
 
 ## Requirements
 
-- Python 3.11 or newer, run through `uv`.
-- `bethkit` provides native wheels for Windows x64 and Linux x86-64.
+- Python 3.11 or newer.
+- `bethkit` native wheels: Windows x64 and Linux x86-64 with glibc 2.34 or newer. macOS is not supported by the current dependency wheels.
 - A Skyrim Special Edition install folder, for example `C:\Games\Skyrim Special Edition`.
+- `uv` is the recommended runner.
 
-## Run
+## Install and run
+
+Run from PyPI without a clone:
 
 ```powershell
+uvx skyrim-modding-mcp
+```
+
+Install as a tool:
+
+```powershell
+uv tool install skyrim-modding-mcp
+skyrim-modding-mcp
+```
+
+Run from a clone:
+
+```powershell
+git clone https://github.com/drLemis/skyrim-modding-mcp.git
 cd skyrim-modding-mcp
 uv sync
 uv run skyrim-modding-mcp
 ```
 
 The server uses MCP over stdio.
-Register it in `opencode.jsonc` under `mcp`:
+Register it in any MCP client:
 
-```jsonc
-"skyrim-modding": {
-  "type": "local",
-  "command": [
-    "skyrim-modding-mcp.exe"
-  ],
-  "enabled": true
+```json
+{
+  "mcpServers": {
+    "skyrim-modding": {
+      "command": "uvx",
+      "args": ["skyrim-modding-mcp"]
+    }
+  }
 }
 ```
 
-The entry is already added to `opencode.jsonc`.
+OpenCode users can add it from a shell:
+
+```sh
+opencode mcp add skyrim-modding -- uvx skyrim-modding-mcp
+```
+
+Add `--global` to the command when the server should be available in every project.
 
 ## First use and configuration
 
@@ -51,6 +84,7 @@ The entry is already added to `opencode.jsonc`.
 
    The server saves the path to `~/.skyrim-modding-mcp/config.json` for later sessions.
 3. If `indexing.running` is true, wait and call `skyrim_status` again. Lookups work against indexed data while the build runs.
+4. Check `skyrim_status.loadOrderMode` and `loadOrder.warnings` if console RefID slots look wrong.
 
 Warm startup:
 - After a successful reconcile, the server saves the source stamp in the `meta` table with key `source_stamp`. The stamp covers plugin and archive sizes and mtimes, plugin list files, Data path, and `load_order_mode`.
@@ -526,4 +560,11 @@ Set `SKYRIM_MODDING_MCP_HOME` to test the real home cache.
 It fails on any parse error or incomplete decoded NIF block and exits with code 1.
 FaceGen trailing bytes stay informational.
 The reference install passed with 38,369 NIFs, 534,833 decoded blocks, 16,272 PEX files, and zero failures.
-`--json` prints one machine-readable object. Desktop runs took about 60 to 190 seconds depending on disk cache state.
+`--json` prints one machine-readable object. Desktop runs took about 54 to 270 seconds depending on disk cache state.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+The server does not bundle Bethesda game assets. It reads your local game files only.
+Key dependencies are `bethkit` (Apache-2.0) and `mcp` (MIT).
