@@ -1,6 +1,6 @@
 [project]
 name = "skyrim-modding-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Indexed MCP server for Skyrim SE mod development: plugins, archives, NIF meshes, Papyrus scripts, and reverse references."
 readme = "README.md"
 license = "MIT"
