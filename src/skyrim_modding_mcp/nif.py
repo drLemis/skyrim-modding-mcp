@@ -127,6 +127,263 @@ TEX_CLAMP_MODE = {
     3: "WRAP_S_WRAP_T",
 }
 
+SKYRIM_HAVOK_MATERIAL = {
+    0: "SKY_HAV_MAT_NONE",
+    131151687: "SKY_HAV_MAT_BROKEN_STONE",
+    322207473: "SKY_HAV_MAT_MATERIAL_CARRIAGE_WHEEL",
+    346811165: "SKY_HAV_MAT_MATERIAL_METAL_LIGHT",
+    365420259: "SKY_HAV_MAT_LIGHT_WOOD",
+    398949039: "SKY_HAV_MAT_SNOW",
+    428587608: "SKY_HAV_MAT_GRAVEL",
+    438912228: "SKY_HAV_MAT_MATERIAL_CHAIN_METAL",
+    493553910: "SKY_HAV_MAT_BOTTLE",
+    500811281: "SKY_HAV_MAT_WOOD",
+    591247106: "SKY_HAV_MAT_SKIN",
+    617099282: "SKY_HAV_MAT_UNKNOWN_617099282",
+    732141076: "SKY_HAV_MAT_BARREL",
+    781661019: "SKY_HAV_MAT_MATERIAL_CERAMIC_MEDIUM",
+    790784366: "SKY_HAV_MAT_MATERIAL_BASKET",
+    873356572: "SKY_HAV_MAT_ICE",
+    880200008: "SKY_HAV_MAT_STAIRS_GLASS",
+    899511101: "SKY_HAV_MAT_STAIRS_STONE",
+    1024582599: "SKY_HAV_MAT_WATER",
+    1028101969: "SKY_HAV_MAT_UNKNOWN_1028101969",
+    1060167844: "SKY_HAV_MAT_MATERIAL_BLADE_1HAND",
+    1264672850: "SKY_HAV_MAT_MATERIAL_BOOK",
+    1286705471: "SKY_HAV_MAT_MATERIAL_CARPET",
+    1288358971: "SKY_HAV_MAT_SOLID_METAL",
+    1305674443: "SKY_HAV_MAT_MATERIAL_AXE_1HAND",
+    1440721808: "SKY_HAV_MAT_UNKNOWN_1440721808",
+    1461712277: "SKY_HAV_MAT_STAIRS_WOOD",
+    1486385281: "SKY_HAV_MAT_MUD",
+    1550912982: "SKY_HAV_MAT_MATERIAL_BOULDER_SMALL",
+    1560365355: "SKY_HAV_MAT_STAIRS_SNOW",
+    1570821952: "SKY_HAV_MAT_HEAVY_STONE",
+    1574477864: "SKY_HAV_MAT_UNKNOWN_1574477864",
+    1591009235: "SKY_HAV_MAT_UNKNOWN_1591009235",
+    1607128641: "SKY_HAV_MAT_MATERIAL_BOWS_STAVES",
+    1803571212: "SKY_HAV_MAT_MATERIAL_WOOD_AS_STAIRS",
+    1848600814: "SKY_HAV_MAT_GRASS",
+    1885326971: "SKY_HAV_MAT_MATERIAL_BOULDER_LARGE",
+    1886078335: "SKY_HAV_MAT_MATERIAL_STONE_AS_STAIRS",
+    2022742644: "SKY_HAV_MAT_MATERIAL_BLADE_2HAND",
+    2025794648: "SKY_HAV_MAT_MATERIAL_BOTTLE_SMALL",
+    2168343821: "SKY_HAV_MAT_SAND",
+    2229413539: "SKY_HAV_MAT_HEAVY_METAL",
+    2290050264: "SKY_HAV_MAT_UNKNOWN_2290050264",
+    2518321175: "SKY_HAV_MAT_DRAGON",
+    2617944780: "SKY_HAV_MAT_MATERIAL_BLADE_1HAND_SMALL",
+    2632367422: "SKY_HAV_MAT_MATERIAL_SKIN_SMALL",
+    2742858142: "SKY_HAV_MAT_MATERIAL_POTS_PANS",
+    2892392795: "SKY_HAV_MAT_STAIRS_BROKEN_STONE",
+    2965929619: "SKY_HAV_MAT_MATERIAL_SKIN_LARGE",
+    2974920155: "SKY_HAV_MAT_ORGANIC",
+    3049421844: "SKY_HAV_MAT_MATERIAL_BONE",
+    3070783559: "SKY_HAV_MAT_HEAVY_WOOD",
+    3074114406: "SKY_HAV_MAT_MATERIAL_CHAIN",
+    3106094762: "SKY_HAV_MAT_DIRT",
+    3387452107: "SKY_HAV_MAT_MATERIAL_SKIN_METAL_LARGE",
+    3424720541: "SKY_HAV_MAT_MATERIAL_ARMOR_LIGHT",
+    3448167928: "SKY_HAV_MAT_MATERIAL_SHIELD_LIGHT",
+    3589100606: "SKY_HAV_MAT_MATERIAL_COIN",
+    3702389584: "SKY_HAV_MAT_MATERIAL_SHIELD_HEAVY",
+    3708432437: "SKY_HAV_MAT_MATERIAL_ARMOR_HEAVY",
+    3725505938: "SKY_HAV_MAT_MATERIAL_ARROW",
+    3739830338: "SKY_HAV_MAT_GLASS",
+    3741512247: "SKY_HAV_MAT_STONE",
+    3764646153: "SKY_HAV_MAT_MATERIAL_WATER_PUDDLE",
+    3839073443: "SKY_HAV_MAT_CLOTH",
+    3855001958: "SKY_HAV_MAT_MATERIAL_SKIN_METAL_SMALL",
+    3895166727: "SKY_HAV_MAT_WARD",
+    3934839107: "SKY_HAV_MAT_WEB",
+    3969592277: "SKY_HAV_MAT_MATERIAL_BLUNT_2HAND",
+    4239621792: "SKY_HAV_MAT_UNKNOWN_4239621792",
+    4283869410: "SKY_HAV_MAT_MATERIAL_BOULDER_MEDIUM",
+    2794252627: "SKY_HAV_MAT_UNKNOWN_2794252627",
+    1668849266: "SKY_HAV_MAT_UNKNOWN_1668849266",
+    1734341287: "SKY_HAV_MAT_UNKNOWN_1734341287",
+    3974071006: "SKY_HAV_MAT_UNKNOWN_3974071006",
+    3941234649: "SKY_HAV_MAT_UNKNOWN_3941234649",
+    1820198263: "SKY_HAV_MAT_UNKNOWN_1820198263",
+}
+
+SKYRIM_LAYER = {
+    0: "SKYL_UNIDENTIFIED",
+    1: "SKYL_STATIC",
+    2: "SKYL_ANIMSTATIC",
+    3: "SKYL_TRANSPARENT",
+    4: "SKYL_CLUTTER",
+    5: "SKYL_WEAPON",
+    6: "SKYL_PROJECTILE",
+    7: "SKYL_SPELL",
+    8: "SKYL_BIPED",
+    9: "SKYL_TREES",
+    10: "SKYL_PROPS",
+    11: "SKYL_WATER",
+    12: "SKYL_TRIGGER",
+    13: "SKYL_TERRAIN",
+    14: "SKYL_TRAP",
+    15: "SKYL_NONCOLLIDABLE",
+    16: "SKYL_CLOUD_TRAP",
+    17: "SKYL_GROUND",
+    18: "SKYL_PORTAL",
+    19: "SKYL_DEBRIS_SMALL",
+    20: "SKYL_DEBRIS_LARGE",
+    21: "SKYL_ACOUSTIC_SPACE",
+    22: "SKYL_ACTORZONE",
+    23: "SKYL_PROJECTILEZONE",
+    24: "SKYL_GASTRAP",
+    25: "SKYL_SHELLCASING",
+    26: "SKYL_TRANSPARENT_SMALL",
+    27: "SKYL_INVISIBLE_WALL",
+    28: "SKYL_TRANSPARENT_SMALL_ANIM",
+    29: "SKYL_WARD",
+    30: "SKYL_CHARCONTROLLER",
+    31: "SKYL_STAIRHELPER",
+    32: "SKYL_DEADBIP",
+    33: "SKYL_BIPED_NO_CC",
+    34: "SKYL_AVOIDBOX",
+    35: "SKYL_COLLISIONBOX",
+    36: "SKYL_CAMERASHPERE",
+    37: "SKYL_DOORDETECTION",
+    38: "SKYL_CONEPROJECTILE",
+    39: "SKYL_CAMERAPICK",
+    40: "SKYL_ITEMPICK",
+    41: "SKYL_LINEOFSIGHT",
+    42: "SKYL_PATHPICK",
+    43: "SKYL_CUSTOMPICK1",
+    44: "SKYL_CUSTOMPICK2",
+    45: "SKYL_SPELLEXPLOSION",
+    46: "SKYL_DROPPINGPICK",
+    47: "SKYL_DEADACTORZONE",
+    48: "SKYL_TRIGGER_FALLINGTRAP",
+    49: "SKYL_NAVCUT",
+    50: "SKYL_CRITTER",
+    51: "SKYL_SPELLTRIGGER",
+    52: "SKYL_LIVING_AND_DEAD_ACTORS",
+    53: "SKYL_DETECTION",
+    54: "SKYL_TRAP_TRIGGER",
+}
+
+HK_MOTION_TYPE = {
+    0: "MO_SYS_INVALID",
+    1: "MO_SYS_DYNAMIC",
+    2: "MO_SYS_SPHERE_INERTIA",
+    3: "MO_SYS_SPHERE_STABILIZED",
+    4: "MO_SYS_BOX_INERTIA",
+    5: "MO_SYS_BOX_STABILIZED",
+    6: "MO_SYS_KEYFRAMED",
+    7: "MO_SYS_FIXED",
+    8: "MO_SYS_THIN_BOX",
+    9: "MO_SYS_CHARACTER",
+}
+HK_DEACTIVATOR_TYPE = {
+    0: "DEACTIVATOR_INVALID",
+    1: "DEACTIVATOR_NEVER",
+    2: "DEACTIVATOR_SPATIAL",
+}
+HK_SOLVER_DEACTIVATION = {
+    0: "SOLVER_DEACTIVATION_INVALID",
+    1: "SOLVER_DEACTIVATION_OFF",
+    2: "SOLVER_DEACTIVATION_LOW",
+    3: "SOLVER_DEACTIVATION_MEDIUM",
+    4: "SOLVER_DEACTIVATION_HIGH",
+    5: "SOLVER_DEACTIVATION_MAX",
+}
+HK_QUALITY_TYPE = {
+    0: "MO_QUAL_INVALID",
+    1: "MO_QUAL_FIXED",
+    2: "MO_QUAL_KEYFRAMED",
+    3: "MO_QUAL_DEBRIS",
+    4: "MO_QUAL_MOVING",
+    5: "MO_QUAL_CRITICAL",
+    6: "MO_QUAL_BULLET",
+    7: "MO_QUAL_USER",
+    8: "MO_QUAL_CHARACTER",
+    9: "MO_QUAL_KEYFRAMED_REPORT",
+}
+HK_RESPONSE_TYPE = {
+    0: "RESPONSE_INVALID",
+    1: "RESPONSE_SIMPLE_CONTACT",
+    2: "RESPONSE_REPORTING",
+    3: "RESPONSE_NONE",
+}
+BROAD_PHASE_TYPE = {
+    0: "BROAD_PHASE_INVALID",
+    1: "BROAD_PHASE_ENTITY",
+    2: "BROAD_PHASE_PHANTOM",
+    3: "BROAD_PHASE_BORDER",
+}
+HK_MOPP_CODE_BUILD_TYPE = {
+    0: "BUILT_WITH_CHUNK_SUBDIVISION",
+    1: "BUILT_WITHOUT_CHUNK_SUBDIVISION",
+    2: "BUILD_NOT_SET",
+}
+HK_WELDING_TYPE = {
+    0: "ANTICLOCKWISE",
+    4: "CLOCKWISE",
+    5: "TWO_SIDED",
+    6: "NONE",
+}
+BHK_CMS_MAT_TYPE = {
+    1: "SINGLE_VALUE_PER_CHUNK",
+    2: "ONE_BYTE_PER_TRIANGLE",
+    3: "TWO_BYTES_PER_TRIANGLE",
+    4: "FOUR_BYTES_PER_TRIANGLE",
+}
+
+COLLISION_OBJECT_TYPES = frozenset(
+    {
+        "bhkCollisionObject",
+        "bhkBlendCollisionObject",
+        "bhkPCollisionObject",
+        "bhkSPCollisionObject",
+    }
+)
+
+COLLISION_BODY_TYPES = frozenset(
+    {
+        "bhkRigidBody",
+        "bhkRigidBodyT",
+        "bhkSimpleShapePhantom",
+        "bhkAabbPhantom",
+    }
+)
+
+COLLISION_SHAPE_TYPES = frozenset(
+    {
+        "bhkBoxShape",
+        "bhkSphereShape",
+        "bhkCapsuleShape",
+        "bhkCylinderShape",
+        "bhkConvexVerticesShape",
+        "bhkCompressedMeshShape",
+        "bhkMoppBvTreeShape",
+        "bhkListShape",
+        "bhkConvexListShape",
+        "bhkTransformShape",
+        "bhkConvexTransformShape",
+        "bhkMultiSphereShape",
+        "bhkPlaneShape",
+        "bhkPackedNiTriStripsShape",
+        "bhkNiTriStripsShape",
+    }
+)
+
+COLLISION_DATA_TYPES = frozenset(
+    {
+        "bhkCompressedMeshShapeData",
+        "hkPackedNiTriStripsData",
+    }
+)
+
+SUPPORTED_COLLISION_TYPES = (
+    COLLISION_OBJECT_TYPES
+    | COLLISION_BODY_TYPES
+    | COLLISION_SHAPE_TYPES
+    | COLLISION_DATA_TYPES
+)
+
 SKY_OBJECT_TYPE = {
     0: "BSSM_SKY_TEXTURE",
     1: "BSSM_SKY_SUNGLARE",
@@ -1595,6 +1852,627 @@ def _parse_ni_skin_partition(
     return d
 
 
+
+# Collision blocks (Bethesda Havok bhk* family)
+# ---------------------------------------------------------------------------
+
+
+def _collision_number(value: float) -> float:
+    result = round(float(value), 6)
+    return 0.0 if result == 0.0 else result
+
+
+def _collision_bounds(minimum: list[float], maximum: list[float]) -> dict:
+    return {
+        "min": [_collision_number(value) for value in minimum],
+        "max": [_collision_number(value) for value in maximum],
+        "size": [
+            _collision_number(float(maximum[i]) - float(minimum[i]))
+            for i in range(3)
+        ],
+    }
+
+
+def _parse_havok_filter(r: _Reader) -> dict:
+    layer = r.u8()
+    flags = r.u8()
+    group = r.u16()
+    return {
+        "layer": _enum_name(SKYRIM_LAYER, layer),
+        "flags": flags,
+        "group": group,
+    }
+
+
+def _parse_collision_material_value(r: _Reader) -> dict:
+    value = r.u32()
+    out: dict[str, Any] = {"value": value}
+    name = SKYRIM_HAVOK_MATERIAL.get(value)
+    if name is not None:
+        out["name"] = name
+    return out
+
+
+def _bounded_count(r: _Reader, label: str, limit: int, stride: int = 1) -> int:
+    count = r.u32()
+    if count > limit:
+        raise NifError(f"{label} count {count} is unreasonable")
+    size = count * stride
+    if size > r.remaining():
+        raise NifError(f"{label} data ({size} bytes) exceeds the block")
+    return count
+
+
+def _read_vec4_list_bounds(r: _Reader, count: int, label: str) -> dict | None:
+    if count > 5_000_000:
+        raise NifError(f"{label} count {count} is unreasonable")
+    size = count * 16
+    if size > r.remaining():
+        raise NifError(f"{label} data ({size} bytes) exceeds the block")
+    if count == 0:
+        return None
+    raw = r.take(size)
+    minimum = [math.inf, math.inf, math.inf]
+    maximum = [-math.inf, -math.inf, -math.inf]
+    for index in range(count):
+        x, y, z, _w = struct.unpack_from("<4f", raw, index * 16)
+        x = _finite_float(x, f"{label} x")
+        y = _finite_float(y, f"{label} y")
+        z = _finite_float(z, f"{label} z")
+        for axis, value in enumerate((x, y, z)):
+            if value < minimum[axis]:
+                minimum[axis] = value
+            if value > maximum[axis]:
+                maximum[axis] = value
+    return _collision_bounds(minimum, maximum)
+
+
+def _collision_radius_value(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _parse_bhk_collision_object(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    target = r.ref()
+    if target is not None:
+        d["target"] = target
+    d["flags"] = r.u16()
+    body = r.ref()
+    if body is not None:
+        d["body"] = body
+    return d
+
+
+def _parse_bhk_blend_collision_object(r: _Reader, strings: list[str]) -> dict:
+    d = _parse_bhk_collision_object(r, strings)
+    d["heirGain"] = r.f32()
+    d["velGain"] = r.f32()
+    return d
+
+
+def _parse_bhk_world_object(r: _Reader) -> dict:
+    d: dict[str, Any] = {}
+    shape = r.ref()
+    if shape is not None:
+        d["shape"] = shape
+    d["filter"] = _parse_havok_filter(r)
+    r.take(4)
+    d["broadPhase"] = _enum_name(BROAD_PHASE_TYPE, r.u8())
+    r.take(3)
+    d["property"] = {
+        "data": r.u32(),
+        "size": r.u32(),
+        "capacityAndFlags": r.u32(),
+    }
+    return d
+
+
+def _parse_bhk_rigid_body(r: _Reader, strings: list[str]) -> dict:
+    d = _parse_bhk_world_object(r)
+    d["collisionResponse"] = _enum_name(HK_RESPONSE_TYPE, r.u8())
+    r.u8()
+    d["contactCallbackDelay"] = r.u16()
+    r.take(4)
+    d["bodyFilter"] = _parse_havok_filter(r)
+    r.take(4)
+    d["unknownInt1"] = r.u32()
+    r.u8()
+    r.u8()
+    d["processContactCallbackDelay"] = r.u16()
+    d["translation"] = _vec4(r)
+    d["rotation"] = [r.f32() for _ in range(4)]
+    d["linearVelocity"] = _vec4(r)
+    d["angularVelocity"] = _vec4(r)
+    r.take(48)  # inertia tensor
+    d["center"] = _vec4(r)
+    for key in (
+        "mass",
+        "linearDamping",
+        "angularDamping",
+        "timeFactor",
+        "gravityFactor",
+        "friction",
+        "rollingFrictionMultiplier",
+        "restitution",
+        "maxLinearVelocity",
+        "maxAngularVelocity",
+        "penetrationDepth",
+    ):
+        d[key] = r.f32()
+    d["motionType"] = _enum_name(HK_MOTION_TYPE, r.u8())
+    d["deactivatorType"] = _enum_name(HK_DEACTIVATOR_TYPE, r.u8())
+    d["solverDeactivation"] = _enum_name(HK_SOLVER_DEACTIVATION, r.u8())
+    d["qualityType"] = _enum_name(HK_QUALITY_TYPE, r.u8())
+    d["autoRemoveLevel"] = r.u8()
+    d["responseModifierFlags"] = r.u8()
+    d["numShapeKeysInContactPoint"] = r.u8()
+    d["forceCollidedOntoPPU"] = r.bool_()
+    r.take(12)
+    constraint_count = _bounded_count(r, "constraint", 4096, 4)
+    constraints: list[int | None] = []
+    for _ in range(constraint_count):
+        constraints.append(r.ref())
+    if constraints:
+        d["constraints"] = constraints
+    d["bodyFlags"] = r.u16()
+    return d
+
+
+def _parse_bhk_simple_shape_phantom(r: _Reader, strings: list[str]) -> dict:
+    d = _parse_bhk_world_object(r)
+    r.take(8)
+    d["transform"] = [r.f32() for _ in range(16)]
+    return d
+
+
+def _parse_bhk_aabb_phantom(r: _Reader, strings: list[str]) -> dict:
+    d = _parse_bhk_world_object(r)
+    r.take(8)
+    minimum = _vec4(r)
+    maximum = _vec4(r)
+    d["bounds"] = _collision_bounds(minimum[:3], maximum[:3])
+    return d
+
+
+def _parse_bhk_sphere_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {
+        "material": _parse_collision_material_value(r),
+        "radius": r.f32(),
+    }
+    radius = _collision_radius_value(d["radius"])
+    if radius is not None:
+        d["bounds"] = _collision_bounds(
+            [-abs(radius)] * 3, [abs(radius)] * 3
+        )
+    return d
+
+
+def _parse_bhk_box_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {
+        "material": _parse_collision_material_value(r),
+        "radius": r.f32(),
+    }
+    r.take(8)
+    dimensions = _vec3(r)
+    r.f32()  # unused float
+    d["dimensions"] = dimensions
+    if all(
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        for value in dimensions
+    ):
+        halves = [abs(float(value)) for value in dimensions]
+        d["bounds"] = _collision_bounds(
+            [-value for value in halves], halves
+        )
+    return d
+
+
+def _parse_bhk_capsule_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {
+        "material": _parse_collision_material_value(r),
+        "radius": r.f32(),
+    }
+    r.take(8)
+    first_point = _vec3(r)
+    first_radius = r.f32()
+    second_point = _vec3(r)
+    second_radius = r.f32()
+    d["firstPoint"] = first_point
+    d["firstRadius"] = first_radius
+    d["secondPoint"] = second_point
+    d["secondRadius"] = second_radius
+    radii = [
+        _collision_radius_value(first_radius),
+        _collision_radius_value(second_radius),
+    ]
+    if all(
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        for value in (*first_point, *second_point)
+    ) and all(value is not None for value in radii):
+        pad = max(abs(value) for value in radii if value is not None)
+        minimum = [
+            min(float(first_point[i]), float(second_point[i])) - pad
+            for i in range(3)
+        ]
+        maximum = [
+            max(float(first_point[i]), float(second_point[i])) + pad
+            for i in range(3)
+        ]
+        d["bounds"] = _collision_bounds(minimum, maximum)
+    return d
+
+
+def _parse_bhk_cylinder_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {
+        "material": _parse_collision_material_value(r),
+        "radius": r.f32(),
+    }
+    r.take(8)
+    vertex_a = _vec4(r)
+    vertex_b = _vec4(r)
+    cylinder_radius = r.f32()
+    r.take(12)
+    d["vertexA"] = vertex_a
+    d["vertexB"] = vertex_b
+    d["cylinderRadius"] = cylinder_radius
+    radius = _collision_radius_value(cylinder_radius)
+    if radius is not None:
+        pad = abs(radius)
+        minimum = [
+            min(float(vertex_a[i]), float(vertex_b[i])) - pad for i in range(3)
+        ]
+        maximum = [
+            max(float(vertex_a[i]), float(vertex_b[i])) + pad for i in range(3)
+        ]
+        d["bounds"] = _collision_bounds(minimum, maximum)
+    return d
+
+
+def _parse_bhk_convex_vertices_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {
+        "material": _parse_collision_material_value(r),
+        "radius": r.f32(),
+    }
+    r.take(24)  # vertices and normals properties
+    vertex_count = r.u32()
+    d["vertexCount"] = vertex_count
+    bounds = _read_vec4_list_bounds(r, vertex_count, "collision vertex")
+    if bounds is not None:
+        d["bounds"] = bounds
+    normal_count = _bounded_count(r, "collision normal", 5_000_000, 16)
+    d["normalCount"] = normal_count
+    r.take(normal_count * 16)
+    return d
+
+
+def _parse_bhk_compressed_mesh_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    target = r.ref()
+    if target is not None:
+        d["target"] = target
+    d["userData"] = r.u32()
+    d["radius"] = r.f32()
+    d["unknownFloat"] = r.f32()
+    d["scale"] = _vec4(r)
+    d["radiusCopy"] = r.f32()
+    d["scaleCopy"] = _vec4(r)
+    data = r.ref()
+    if data is not None:
+        d["data"] = data
+    return d
+
+
+def _parse_bhk_compressed_mesh_shape_data(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    d["bitsPerIndex"] = r.u32()
+    d["bitsPerWIndex"] = r.u32()
+    d["maskWIndex"] = r.u32()
+    d["maskIndex"] = r.u32()
+    d["error"] = r.f32()
+    aabb_min = _vec4(r)
+    aabb_max = _vec4(r)
+    d["aabb"] = {"min": aabb_min, "max": aabb_max}
+    d["bounds"] = _collision_bounds(aabb_min[:3], aabb_max[:3])
+    d["weldingType"] = _enum_name(HK_WELDING_TYPE, r.u8())
+    d["materialType"] = _enum_name(BHK_CMS_MAT_TYPE, r.u8())
+    for bits in (32, 16, 8):
+        count = _bounded_count(r, f"compressed mesh material{bits}", 1_000_000, 4)
+        if count:
+            r.take(count * 4)
+            d[f"materials{bits}Count"] = count
+    material_count = _bounded_count(
+        r, "compressed mesh material", 65_536, 8
+    )
+    chunk_materials: list[dict] = []
+    for _ in range(material_count):
+        material = _parse_collision_material_value(r)
+        chunk_materials.append({"material": material, "filter": _parse_havok_filter(r)})
+    d["chunkMaterials"] = chunk_materials
+    d["namedMaterialCount"] = r.u32()
+    transform_count = _bounded_count(r, "compressed mesh transform", 1_000_000, 32)
+    r.take(transform_count * 32)
+    d["transformCount"] = transform_count
+    big_vertex_count = _bounded_count(r, "compressed mesh big vertex", 5_000_000, 16)
+    r.take(big_vertex_count * 16)
+    d["bigVertexCount"] = big_vertex_count
+    big_triangle_count = _bounded_count(r, "compressed mesh big triangle", 5_000_000, 12)
+    r.take(big_triangle_count * 12)
+    d["bigTriangleCount"] = big_triangle_count
+    chunk_count = r.u32()
+    if chunk_count > 1_000_000:
+        raise NifError(f"compressed mesh chunk count {chunk_count} is unreasonable")
+    d["chunkCount"] = chunk_count
+    vertex_total = 0
+    index_total = 0
+    welding_total = 0
+    for _ in range(chunk_count):
+        r.take(16)  # chunk translation
+        r.u32()  # material index
+        r.u16()  # reference
+        r.u16()  # transform index
+        num_vertices = r.u32()
+        if num_vertices % 3 != 0:
+            raise NifError(
+                f"compressed mesh chunk vertex count {num_vertices} is not a multiple of 3"
+            )
+        vertex_count = num_vertices // 3
+        if vertex_count > 5_000_000:
+            raise NifError(
+                f"compressed mesh chunk vertex count {vertex_count} is unreasonable"
+            )
+        if vertex_count * 6 > r.remaining():
+            raise NifError("compressed mesh chunk vertices exceed the block")
+        r.take(vertex_count * 6)
+        vertex_total += vertex_count
+        index_count = _bounded_count(r, "compressed mesh chunk index", 50_000_000, 2)
+        r.take(index_count * 2)
+        index_total += index_count
+        strip_count = _bounded_count(r, "compressed mesh chunk strip", 50_000_000, 2)
+        r.take(strip_count * 2)
+        welding_count = _bounded_count(
+            r, "compressed mesh chunk welding", 50_000_000, 2
+        )
+        r.take(welding_count * 2)
+        welding_total += welding_count
+    d["vertexCount"] = vertex_total
+    d["indexCount"] = index_total
+    d["weldingCount"] = welding_total
+    d["convexPieceCount"] = r.u32()
+    return d
+
+
+def _parse_bhk_mopp_bv_tree_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    shape = r.ref()
+    if shape is not None:
+        d["shape"] = shape
+    r.take(12)
+    d["scale"] = r.f32()
+    data_size = r.u32()
+    if data_size > 100_000_000:
+        raise NifError(f"MOPP data size {data_size} is unreasonable")
+    offset = _vec4(r)
+    build_type = r.u8()
+    if data_size > r.remaining():
+        raise NifError(
+            f"MOPP data size {data_size} exceeds the remaining {r.remaining()} bytes"
+        )
+    r.take(data_size)
+    d["mopp"] = {
+        "dataSize": data_size,
+        "offset": offset,
+        "buildType": _enum_name(HK_MOPP_CODE_BUILD_TYPE, build_type),
+    }
+    return d
+
+
+def _parse_bhk_list_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    count = r.u32()
+    if count > 4096:
+        raise NifError(f"collision list shape count {count} is unreasonable")
+    if count * 4 > r.remaining():
+        raise NifError("collision list shape refs exceed the block")
+    d["subShapes"] = [r.ref() for _ in range(count)]
+    d["material"] = _parse_collision_material_value(r)
+    r.take(24)  # child shape and child filter properties
+    filter_count = _bounded_count(r, "collision list filter", 4096, 4)
+    r.take(filter_count * 4)
+    return d
+
+
+def _parse_bhk_convex_list_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    count = r.u32()
+    if count > 4096:
+        raise NifError(f"convex list shape count {count} is unreasonable")
+    if count * 4 > r.remaining():
+        raise NifError("convex list shape refs exceed the block")
+    d["subShapes"] = [r.ref() for _ in range(count)]
+    d["material"] = _parse_collision_material_value(r)
+    d["radius"] = r.f32()
+    d["unknownInt"] = r.u32()
+    d["unknownFloat"] = r.f32()
+    r.take(12)
+    d["useCachedAabb"] = r.bool_()
+    d["closestPointMinDistance"] = r.f32()
+    return d
+
+
+def _parse_bhk_transform_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    shape = r.ref()
+    if shape is not None:
+        d["shape"] = shape
+    d["material"] = _parse_collision_material_value(r)
+    d["radius"] = r.f32()
+    r.take(8)
+    d["transform"] = [r.f32() for _ in range(16)]
+    return d
+
+
+def _parse_bhk_multi_sphere_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {"material": _parse_collision_material_value(r)}
+    r.take(12)
+    count = _bounded_count(r, "multi sphere", 1024, 16)
+    spheres: list[dict] = []
+    minimum = [math.inf, math.inf, math.inf]
+    maximum = [-math.inf, -math.inf, -math.inf]
+    for _ in range(count):
+        center = _vec3(r)
+        radius = r.f32()
+        spheres.append({"center": center, "radius": radius})
+        radius_value = _collision_radius_value(radius)
+        if radius_value is None:
+            continue
+        for axis in range(3):
+            value = center[axis]
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                continue
+            lower = float(value) - abs(radius_value)
+            upper = float(value) + abs(radius_value)
+            if lower < minimum[axis]:
+                minimum[axis] = lower
+            if upper > maximum[axis]:
+                maximum[axis] = upper
+    if spheres:
+        d["spheres"] = spheres
+    if math.isfinite(minimum[0]):
+        d["bounds"] = _collision_bounds(minimum, maximum)
+    return d
+
+
+def _parse_bhk_plane_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {"material": _parse_collision_material_value(r)}
+    r.take(12)
+    normal = _vec3(r)
+    constant = r.f32()
+    half_extents = _vec4(r)
+    center = _vec4(r)
+    d["planeNormal"] = normal
+    d["planeConstant"] = constant
+    d["aabbHalfExtents"] = half_extents
+    d["aabbCenter"] = center
+    halves = [abs(float(half_extents[i])) for i in range(3)]
+    center_xyz = [float(center[i]) for i in range(3)]
+    d["bounds"] = _collision_bounds(
+        [center_xyz[i] - halves[i] for i in range(3)],
+        [center_xyz[i] + halves[i] for i in range(3)],
+    )
+    return d
+
+
+def _parse_bhk_packed_ni_tri_strips_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {"userData": r.u32()}
+    r.take(4)
+    d["radius"] = r.f32()
+    r.take(4)
+    d["scale"] = _vec4(r)
+    d["radiusCopy"] = r.f32()
+    d["scaleCopy"] = _vec4(r)
+    data = r.ref()
+    if data is not None:
+        d["data"] = data
+    return d
+
+
+def _parse_hk_packed_ni_tri_strips_data(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {}
+    triangle_count = _bounded_count(r, "packed collision triangle", 5_000_000, 8)
+    r.take(triangle_count * 8)
+    d["triangleCount"] = triangle_count
+    vertex_count = r.u32()
+    if vertex_count > 5_000_000:
+        raise NifError(f"packed collision vertex count {vertex_count} is unreasonable")
+    compressed = r.bool_()
+    d["vertexCount"] = vertex_count
+    d["compressed"] = compressed
+    vertex_size = 6 if compressed else 12
+    if vertex_count * vertex_size > r.remaining():
+        raise NifError("packed collision vertices exceed the block")
+    raw = r.take(vertex_count * vertex_size)
+    minimum = [math.inf, math.inf, math.inf]
+    maximum = [-math.inf, -math.inf, -math.inf]
+    if vertex_count:
+        fmt = "<3e" if compressed else "<3f"
+        for index in range(vertex_count):
+            try:
+                x, y, z = struct.unpack_from(fmt, raw, index * vertex_size)
+            except (struct.error, OverflowError):
+                continue
+            if not all(math.isfinite(value) for value in (x, y, z)):
+                continue
+            for axis, value in enumerate((x, y, z)):
+                if value < minimum[axis]:
+                    minimum[axis] = value
+                if value > maximum[axis]:
+                    maximum[axis] = value
+    if math.isfinite(minimum[0]):
+        d["bounds"] = _collision_bounds(minimum, maximum)
+    sub_count = r.u16()
+    sub_shapes: list[dict] = []
+    for _ in range(sub_count):
+        filter_info = _parse_havok_filter(r)
+        num_vertices = r.u32()
+        material = _parse_collision_material_value(r)
+        if len(sub_shapes) < 256:
+            sub_shapes.append(
+                {
+                    "filter": filter_info,
+                    "vertexCount": num_vertices,
+                    "material": material,
+                }
+            )
+    d["subShapeCount"] = sub_count
+    if sub_shapes:
+        d["subShapes"] = sub_shapes
+    return d
+
+
+def _parse_bhk_ni_tri_strips_shape(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = {"material": _parse_collision_material_value(r)}
+    d["radius"] = r.f32()
+    r.take(20)
+    d["growBy"] = r.u32()
+    d["scale"] = _vec4(r)
+    count = _bounded_count(r, "tri strips data ref", 4096, 4)
+    d["stripsData"] = [r.ref() for _ in range(count)]
+    filter_count = _bounded_count(r, "tri strips filter", 4096, 4)
+    r.take(filter_count * 4)
+    return d
+
+
+COLLISION_PARSERS: dict[str, Any] = {
+    "bhkCollisionObject": _parse_bhk_collision_object,
+    "bhkBlendCollisionObject": _parse_bhk_blend_collision_object,
+    "bhkPCollisionObject": _parse_bhk_collision_object,
+    "bhkSPCollisionObject": _parse_bhk_collision_object,
+    "bhkRigidBody": _parse_bhk_rigid_body,
+    "bhkRigidBodyT": _parse_bhk_rigid_body,
+    "bhkSimpleShapePhantom": _parse_bhk_simple_shape_phantom,
+    "bhkAabbPhantom": _parse_bhk_aabb_phantom,
+    "bhkBoxShape": _parse_bhk_box_shape,
+    "bhkSphereShape": _parse_bhk_sphere_shape,
+    "bhkCapsuleShape": _parse_bhk_capsule_shape,
+    "bhkCylinderShape": _parse_bhk_cylinder_shape,
+    "bhkConvexVerticesShape": _parse_bhk_convex_vertices_shape,
+    "bhkCompressedMeshShape": _parse_bhk_compressed_mesh_shape,
+    "bhkCompressedMeshShapeData": _parse_bhk_compressed_mesh_shape_data,
+    "bhkMoppBvTreeShape": _parse_bhk_mopp_bv_tree_shape,
+    "bhkListShape": _parse_bhk_list_shape,
+    "bhkConvexListShape": _parse_bhk_convex_list_shape,
+    "bhkTransformShape": _parse_bhk_transform_shape,
+    "bhkConvexTransformShape": _parse_bhk_transform_shape,
+    "bhkMultiSphereShape": _parse_bhk_multi_sphere_shape,
+    "bhkPlaneShape": _parse_bhk_plane_shape,
+    "bhkPackedNiTriStripsShape": _parse_bhk_packed_ni_tri_strips_shape,
+    "hkPackedNiTriStripsData": _parse_hk_packed_ni_tri_strips_data,
+    "bhkNiTriStripsShape": _parse_bhk_ni_tri_strips_shape,
+}
+
+
 PARSERS: dict[str, Any] = {
     "NiTextureTransformController": _parse_texture_transform_controller,
     "BSEffectShaderPropertyFloatController": _parse_effect_float_controller,
@@ -1670,9 +2548,9 @@ def parse_nif(
     positions, uvs, normals, tangents, colors, skin, and triangles to include
     raw per-vertex or index arrays for geometry blocks. The skin field also
     decodes raw NiSkinData and NiSkinPartition weights, bone indices, and
-    triangle arrays. Pass scene=True to also decode node blocks for
-    build_scene(). Skin instance, skin data, and skin partition blocks are
-    decoded as metadata for both normal and scene parses.
+    triangle arrays. Skin instance, skin data, and skin partition blocks are
+    decoded as metadata for both normal and scene parses. Pass scene=True to
+    also decode node blocks and collision blocks for build_scene().
     """
     want = frozenset(geometry_fields or ())
     scan_data = bool(include_bounds or want)
@@ -1747,11 +2625,14 @@ def parse_nif(
         is_geometry = block_type in GEOMETRY_BLOCK_TYPES
         is_node = scene and block_type in NODE_BLOCK_TYPES
         is_skin = block_type in SKIN_BLOCK_TYPES
+        collision_parser = COLLISION_PARSERS.get(block_type) if scene else None
+        is_collision = collision_parser is not None
         if (
             parser is None
             and not is_geometry
             and not is_node
             and not is_skin
+            and not is_collision
             and block_type != "NiTriShapeData"
         ):
             continue
@@ -1781,6 +2662,9 @@ def parse_nif(
                 fields = _parse_ni_tri_shape(reader, strings, want, scan_data, True)
             elif block_type == "NiTriShapeData":
                 fields = _parse_ni_tri_shape_data(reader, strings, want, scan_data)
+            elif is_collision:
+                assert collision_parser is not None
+                fields = collision_parser(reader, strings)
             else:
                 assert parser is not None
                 fields = parser(reader, strings)
@@ -2505,6 +3389,638 @@ def resolve_skin_info(
     return info
 
 
+def _bounds_union(bounds_list: list[dict | None]) -> dict | None:
+    valid = [
+        bounds
+        for bounds in bounds_list
+        if isinstance(bounds, dict)
+        and isinstance(bounds.get("min"), (list, tuple))
+        and isinstance(bounds.get("max"), (list, tuple))
+        and len(bounds["min"]) == 3
+        and len(bounds["max"]) == 3
+    ]
+    if not valid:
+        return None
+    minimum = [math.inf, math.inf, math.inf]
+    maximum = [-math.inf, -math.inf, -math.inf]
+    for bounds in valid:
+        for axis in range(3):
+            minimum[axis] = min(minimum[axis], float(bounds["min"][axis]))
+            maximum[axis] = max(maximum[axis], float(bounds["max"][axis]))
+    return _collision_bounds(minimum, maximum)
+
+
+def _transform_bounds_matrix(
+    bounds: dict, matrix: Any
+) -> dict | None:
+    if (
+        not isinstance(matrix, (list, tuple))
+        or len(matrix) != 16
+        or not all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            for value in matrix
+        )
+    ):
+        return None
+    minimum = bounds.get("min")
+    maximum = bounds.get("max")
+    if (
+        not isinstance(minimum, (list, tuple))
+        or not isinstance(maximum, (list, tuple))
+        or len(minimum) != 3
+        or len(maximum) != 3
+    ):
+        return None
+
+    def transform(point: list[float]) -> list[float]:
+        x, y, z = point
+        return [
+            x * matrix[0] + y * matrix[1] + z * matrix[2] + matrix[3],
+            x * matrix[4] + y * matrix[5] + z * matrix[6] + matrix[7],
+            x * matrix[8] + y * matrix[9] + z * matrix[10] + matrix[11],
+        ]
+
+    world_min = [math.inf, math.inf, math.inf]
+    world_max = [-math.inf, -math.inf, -math.inf]
+    for x in (float(minimum[0]), float(maximum[0])):
+        for y in (float(minimum[1]), float(maximum[1])):
+            for z in (float(minimum[2]), float(maximum[2])):
+                point = transform([x, y, z])
+                for axis in range(3):
+                    world_min[axis] = min(world_min[axis], point[axis])
+                    world_max[axis] = max(world_max[axis], point[axis])
+    return _collision_bounds(world_min, world_max)
+
+
+def _build_collision_summary(
+    parsed: dict,
+    by_index: dict[int, dict],
+    nodes_out: list[dict],
+    shapes_out: list[dict],
+) -> dict[str, Any]:
+    types = parsed.get("blockTypes", [])
+
+    def block_type_at(index: int | None) -> str | None:
+        if index is None:
+            return None
+        try:
+            value = int(index)
+        except (TypeError, ValueError):
+            return None
+        if 0 <= value < len(types):
+            return types[value]
+        return None
+
+    def ref_info(index: int | None) -> dict | None:
+        if index is None:
+            return None
+        info = _ref_info(parsed, int(index))
+        if info is None:
+            return {"index": int(index), "missing": True}
+        return info
+
+    collision_objects: list[dict] = []
+    collision_bodies: list[dict] = []
+    collision_shapes: list[dict] = []
+    unsupported: list[dict] = []
+    unsupported_seen: set[int] = set()
+    represented: set[int] = set()
+
+    def add_unsupported(
+        index: int | None,
+        block_type: str | None,
+        role: str,
+        reason: str,
+        extra: dict | None = None,
+    ) -> None:
+        if index is None:
+            return
+        index = int(index)
+        if index in unsupported_seen:
+            return
+        unsupported_seen.add(index)
+        entry: dict[str, Any] = {
+            "index": index,
+            "type": block_type,
+            "role": role,
+            "supported": False,
+            "reason": reason,
+        }
+        if extra:
+            for key, value in extra.items():
+                if value is not None:
+                    entry[key] = value
+        unsupported.append(entry)
+
+    owners: list[tuple[int, dict]] = []
+    for entry in list(nodes_out) + list(shapes_out):
+        block = by_index.get(entry["index"])
+        if block is None:
+            continue
+        collision_ref = block.get("data", {}).get("collision")
+        if collision_ref is None:
+            continue
+        owner: dict[str, Any] = {"index": entry["index"], "type": entry["type"]}
+        if entry.get("name"):
+            owner["name"] = entry["name"]
+        owners.append((int(collision_ref), owner))
+
+    built_shapes: dict[int, dict] = {}
+    shape_stack: set[int] = set()
+    missing_shape_links: set[int | None] = set()
+
+    def process_shape(index: int | None, referenced_by: int) -> dict:
+        if index is None:
+            if None not in missing_shape_links:
+                missing_shape_links.add(None)
+                collision_shapes.append(
+                    {
+                        "index": None,
+                        "type": None,
+                        "missing": True,
+                        "referencedBy": referenced_by,
+                        "reason": "collision body has no shape link",
+                    }
+                )
+            return {"missing": True}
+        index = int(index)
+        if index in built_shapes:
+            return ref_info(index) or {"index": index}
+        if index in shape_stack:
+            return ref_info(index) or {"index": index}
+        stype = block_type_at(index)
+        if stype is None:
+            if index not in missing_shape_links:
+                missing_shape_links.add(index)
+                collision_shapes.append(
+                    {
+                        "index": index,
+                        "type": None,
+                        "missing": True,
+                        "referencedBy": referenced_by,
+                        "reason": f"collision shape block index {index} does not exist",
+                    }
+                )
+            return {"index": index, "missing": True}
+        if stype not in COLLISION_SHAPE_TYPES:
+            add_unsupported(
+                index,
+                stype,
+                "shape",
+                "unsupported collision shape type",
+                {"referencedBy": referenced_by},
+            )
+            return {"index": index, "type": stype, "supported": False}
+        block = by_index.get(index)
+        if block is None or block.get("error"):
+            add_unsupported(
+                index,
+                stype,
+                "shape",
+                "collision shape block could not be decoded",
+                {
+                    "referencedBy": referenced_by,
+                    "error": block.get("error") if block else None,
+                },
+            )
+            return {"index": index, "type": stype, "supported": False}
+
+        represented.add(index)
+        shape_stack.add(index)
+        data = block.get("data", {})
+        entry: dict[str, Any] = {"index": index, "type": stype}
+        material = data.get("material")
+        if isinstance(material, dict):
+            entry["material"] = material
+        if "radius" in data:
+            entry["radius"] = data["radius"]
+        if stype == "bhkBoxShape":
+            if "dimensions" in data:
+                entry["dimensions"] = data["dimensions"]
+        elif stype == "bhkCapsuleShape":
+            for key in ("firstPoint", "firstRadius", "secondPoint", "secondRadius"):
+                if key in data:
+                    entry[key] = data[key]
+        elif stype == "bhkCylinderShape":
+            for key in ("vertexA", "vertexB", "cylinderRadius"):
+                if key in data:
+                    entry[key] = data[key]
+        elif stype == "bhkConvexVerticesShape":
+            entry["vertexCount"] = data.get("vertexCount", 0)
+            entry["normalCount"] = data.get("normalCount", 0)
+        elif stype == "bhkCompressedMeshShape":
+            if data.get("target") is not None:
+                entry["target"] = ref_info(data["target"])
+            for key in ("userData", "scale", "radiusCopy", "scaleCopy"):
+                if key in data:
+                    entry[key] = data[key]
+            data_index = data.get("data")
+            if data_index is not None:
+                data_index = int(data_index)
+                entry["data"] = ref_info(data_index)
+                data_block = by_index.get(data_index)
+                data_type = block_type_at(data_index)
+                if (
+                    data_block is None
+                    or data_type != "bhkCompressedMeshShapeData"
+                ):
+                    add_unsupported(
+                        data_index,
+                        data_type,
+                        "shapeData",
+                        "collision mesh data block is missing or unsupported",
+                        {"referencedBy": index},
+                    )
+                elif data_block.get("error"):
+                    add_unsupported(
+                        data_index,
+                        data_type,
+                        "shapeData",
+                        "collision mesh data block could not be decoded",
+                        {
+                            "referencedBy": index,
+                            "error": data_block.get("error"),
+                        },
+                    )
+                else:
+                    represented.add(data_index)
+                    mesh = data_block.get("data", {})
+                    if isinstance(mesh.get("bounds"), dict):
+                        entry["bounds"] = mesh["bounds"]
+                    materials = [
+                        item["material"]
+                        for item in mesh.get("chunkMaterials", [])
+                        if isinstance(item, dict)
+                        and isinstance(item.get("material"), dict)
+                    ]
+                    if materials:
+                        entry["materials"] = materials
+                        entry.setdefault("material", materials[0])
+                    mesh_summary: dict[str, Any] = {}
+                    if materials:
+                        mesh_summary["chunkMaterialCount"] = len(materials)
+                    for key in (
+                        "transformCount",
+                        "bigVertexCount",
+                        "bigTriangleCount",
+                        "chunkCount",
+                        "vertexCount",
+                        "indexCount",
+                        "weldingCount",
+                        "convexPieceCount",
+                        "weldingType",
+                        "materialType",
+                    ):
+                        if key in mesh:
+                            mesh_summary[key] = mesh[key]
+                    if mesh_summary:
+                        entry["mesh"] = mesh_summary
+        elif stype == "bhkMoppBvTreeShape":
+            for key in ("scale", "mopp"):
+                if key in data:
+                    entry[key] = data[key]
+            child = data.get("shape")
+            entry["shape"] = ref_info(child)
+            if child is not None:
+                child_ref = process_shape(child, index)
+                entry["shape"] = child_ref
+                child_entry = built_shapes.get(int(child))
+                if child_entry and isinstance(child_entry.get("bounds"), dict):
+                    entry["bounds"] = child_entry["bounds"]
+        elif stype in ("bhkListShape", "bhkConvexListShape"):
+            sub_refs: list[dict] = []
+            child_bounds: list[dict | None] = []
+            for sub in data.get("subShapes", []):
+                sub_ref = process_shape(sub, index)
+                sub_refs.append(sub_ref)
+                if isinstance(sub, int):
+                    child_entry = built_shapes.get(sub)
+                    if child_entry is not None:
+                        child_bounds.append(child_entry.get("bounds"))
+            entry["subShapes"] = sub_refs
+            if stype == "bhkConvexListShape":
+                for key in ("useCachedAabb", "closestPointMinDistance"):
+                    if key in data:
+                        entry[key] = data[key]
+            bounds = _bounds_union(child_bounds)
+            if bounds is not None:
+                entry["bounds"] = bounds
+        elif stype in ("bhkTransformShape", "bhkConvexTransformShape"):
+            child = data.get("shape")
+            entry["shape"] = ref_info(child)
+            if "transform" in data:
+                entry["transform"] = data["transform"]
+            if child is not None:
+                child_ref = process_shape(child, index)
+                entry["shape"] = child_ref
+                child_entry = built_shapes.get(int(child))
+                if child_entry and isinstance(child_entry.get("bounds"), dict):
+                    transformed = _transform_bounds_matrix(
+                        child_entry["bounds"], data.get("transform")
+                    )
+                    if transformed is not None:
+                        entry["bounds"] = transformed
+        elif stype == "bhkMultiSphereShape":
+            if "spheres" in data:
+                entry["spheres"] = data["spheres"]
+        elif stype == "bhkPlaneShape":
+            for key in (
+                "planeNormal",
+                "planeConstant",
+                "aabbHalfExtents",
+                "aabbCenter",
+            ):
+                if key in data:
+                    entry[key] = data[key]
+        elif stype == "bhkPackedNiTriStripsShape":
+            for key in ("userData", "scale", "radiusCopy", "scaleCopy"):
+                if key in data:
+                    entry[key] = data[key]
+            data_index = data.get("data")
+            if data_index is not None:
+                data_index = int(data_index)
+                entry["data"] = ref_info(data_index)
+                data_block = by_index.get(data_index)
+                data_type = block_type_at(data_index)
+                if data_block is None or data_type != "hkPackedNiTriStripsData":
+                    add_unsupported(
+                        data_index,
+                        data_type,
+                        "shapeData",
+                        "packed collision data block is missing or unsupported",
+                        {"referencedBy": index},
+                    )
+                elif data_block.get("error"):
+                    add_unsupported(
+                        data_index,
+                        data_type,
+                        "shapeData",
+                        "packed collision data block could not be decoded",
+                        {
+                            "referencedBy": index,
+                            "error": data_block.get("error"),
+                        },
+                    )
+                else:
+                    represented.add(data_index)
+                    mesh = data_block.get("data", {})
+                    if isinstance(mesh.get("bounds"), dict):
+                        entry["bounds"] = mesh["bounds"]
+                    for key in ("triangleCount", "vertexCount", "compressed"):
+                        if key in mesh:
+                            entry[key] = mesh[key]
+                    materials = [
+                        sub["material"]
+                        for sub in mesh.get("subShapes", [])
+                        if isinstance(sub, dict)
+                        and isinstance(sub.get("material"), dict)
+                    ]
+                    if materials:
+                        entry["materials"] = materials
+                        entry.setdefault("material", materials[0])
+        elif stype == "bhkNiTriStripsShape":
+            for key in ("growBy", "scale"):
+                if key in data:
+                    entry[key] = data[key]
+            entry["stripsData"] = [
+                ref_info(item) for item in data.get("stripsData", [])
+            ]
+        if "bounds" not in entry and isinstance(data.get("bounds"), dict):
+            entry["bounds"] = data["bounds"]
+
+        built_shapes[index] = entry
+        collision_shapes.append(entry)
+        shape_stack.discard(index)
+        return ref_info(index) or {"index": index}
+
+    for collision_index, owner in owners:
+        ctype = block_type_at(collision_index)
+        if ctype is None:
+            collision_objects.append(
+                {
+                    "index": collision_index,
+                    "type": None,
+                    "owner": owner,
+                    "missing": True,
+                    "reason": f"collision block index {collision_index} does not exist",
+                }
+            )
+            continue
+        if ctype not in COLLISION_OBJECT_TYPES:
+            add_unsupported(
+                collision_index,
+                ctype,
+                "collisionObject",
+                "unsupported collision object type",
+                {"owner": owner},
+            )
+            continue
+        object_block = by_index.get(collision_index)
+        if object_block is None or object_block.get("error"):
+            reason = "collision object block could not be decoded"
+            add_unsupported(
+                collision_index,
+                ctype,
+                "collisionObject",
+                reason,
+                {
+                    "owner": owner,
+                    "error": object_block.get("error") if object_block else None,
+                },
+            )
+            collision_objects.append(
+                {
+                    "index": collision_index,
+                    "type": ctype,
+                    "owner": owner,
+                    "missing": True,
+                    "reason": reason,
+                }
+            )
+            continue
+        represented.add(collision_index)
+        object_data = object_block.get("data", {})
+        object_entry: dict[str, Any] = {
+            "index": collision_index,
+            "type": ctype,
+            "owner": owner,
+        }
+        if object_data.get("target") is not None:
+            object_entry["target"] = ref_info(object_data["target"])
+        if "flags" in object_data:
+            object_entry["flags"] = object_data["flags"]
+        if ctype == "bhkBlendCollisionObject":
+            for key in ("heirGain", "velGain"):
+                if key in object_data:
+                    object_entry[key] = object_data[key]
+        body_ref = object_data.get("body")
+        object_entry["body"] = ref_info(body_ref)
+        collision_objects.append(object_entry)
+
+        if body_ref is None:
+            collision_bodies.append(
+                {
+                    "index": None,
+                    "type": None,
+                    "collisionObject": {
+                        "index": collision_index,
+                        "type": ctype,
+                    },
+                    "owner": owner,
+                    "missing": True,
+                    "reason": "collision object has no body link",
+                }
+            )
+            continue
+        body_ref = int(body_ref)
+        btype = block_type_at(body_ref)
+        if btype is None:
+            collision_bodies.append(
+                {
+                    "index": body_ref,
+                    "type": None,
+                    "collisionObject": {
+                        "index": collision_index,
+                        "type": ctype,
+                    },
+                    "owner": owner,
+                    "missing": True,
+                    "reason": f"collision body block index {body_ref} does not exist",
+                }
+            )
+            continue
+        if btype not in COLLISION_BODY_TYPES:
+            add_unsupported(
+                body_ref,
+                btype,
+                "body",
+                "unsupported collision body type",
+                {"owner": owner, "collisionObject": collision_index},
+            )
+            continue
+        body_block = by_index.get(body_ref)
+        if body_block is None or body_block.get("error"):
+            reason = "collision body block could not be decoded"
+            add_unsupported(
+                body_ref,
+                btype,
+                "body",
+                reason,
+                {
+                    "owner": owner,
+                    "collisionObject": collision_index,
+                    "error": body_block.get("error") if body_block else None,
+                },
+            )
+            collision_bodies.append(
+                {
+                    "index": body_ref,
+                    "type": btype,
+                    "collisionObject": {
+                        "index": collision_index,
+                        "type": ctype,
+                    },
+                    "owner": owner,
+                    "missing": True,
+                    "reason": reason,
+                }
+            )
+            continue
+        represented.add(body_ref)
+        body_data = body_block.get("data", {})
+        body_entry: dict[str, Any] = {
+            "index": body_ref,
+            "type": btype,
+            "collisionObject": {"index": collision_index, "type": ctype},
+            "owner": owner,
+        }
+        shape_ref = body_data.get("shape")
+        body_entry["shape"] = ref_info(shape_ref)
+        for key in (
+            "filter",
+            "broadPhase",
+            "collisionResponse",
+            "processContactCallbackDelay",
+            "motionType",
+            "mass",
+            "friction",
+            "restitution",
+            "translation",
+            "rotation",
+            "linearVelocity",
+            "angularVelocity",
+            "center",
+            "gravityFactor",
+            "linearDamping",
+            "angularDamping",
+            "timeFactor",
+            "penetrationDepth",
+            "deactivatorType",
+            "solverDeactivation",
+            "qualityType",
+            "bodyFlags",
+        ):
+            if key in body_data:
+                body_entry[key] = body_data[key]
+        if isinstance(body_data.get("bounds"), dict):
+            body_entry["bounds"] = body_data["bounds"]
+        constraints = body_data.get("constraints") or []
+        if constraints:
+            body_entry["constraints"] = [ref_info(item) for item in constraints]
+            for constraint in constraints:
+                if constraint is None:
+                    continue
+                add_unsupported(
+                    int(constraint),
+                    block_type_at(int(constraint)),
+                    "constraint",
+                    "unsupported collision constraint block",
+                    {"referencedBy": body_ref},
+                )
+        collision_bodies.append(body_entry)
+        processed_shape = process_shape(shape_ref, body_ref)
+        if processed_shape:
+            body_entry["shape"] = processed_shape
+
+    for index, block_type in enumerate(types):
+        if block_type in COLLISION_DATA_TYPES:
+            block = by_index.get(index)
+            if block is not None and block.get("error"):
+                add_unsupported(
+                    index,
+                    block_type,
+                    "block",
+                    "collision block could not be decoded",
+                    {"error": block["error"]},
+                )
+            continue
+        if not (
+            block_type.startswith("bhk") or block_type.startswith("hk")
+        ):
+            continue
+        if block_type in SUPPORTED_COLLISION_TYPES:
+            block = by_index.get(index)
+            if block is not None and block.get("error"):
+                add_unsupported(
+                    index,
+                    block_type,
+                    "block",
+                    "collision block could not be decoded",
+                    {"error": block["error"]},
+                )
+            continue
+        add_unsupported(
+            index, block_type, "block", "unsupported collision block type"
+        )
+
+    return {
+        "objects": collision_objects,
+        "bodies": collision_bodies,
+        "shapes": collision_shapes,
+        "unsupported": unsupported,
+    }
+
+
 def build_scene(
     parsed: dict,
     *,
@@ -2513,11 +4029,14 @@ def build_scene(
 ) -> dict[str, Any]:
     """Build the node tree, shape placements, and world-space bounds.
 
-    The parser must run with scene=True and include_bounds=True so node blocks
-    and shape-local bounds are present. Transform rotations use the NIF
-    column-major 3x3 order. World bounds are axis-aligned boxes around the
-    transformed shape-local bounding box corners. Skinned shapes include bone
-    names and indices; unskinned shapes set hasSkin=false and skin=null.
+    The parser must run with scene=True and include_bounds=True so node blocks,
+    shape-local bounds, and collision blocks are present. Transform rotations
+    use the NIF column-major 3x3 order. World bounds are axis-aligned boxes
+    around the transformed shape-local bounding box corners. Skinned shapes
+    include bone names and indices; unskinned shapes set hasSkin=false and
+    skin=null. The collision summary lists linked collision objects, bodies,
+    shapes with bounds and material names, and explicit entries for unsupported
+    collision blocks.
     """
     by_index = _block_index(parsed)
     node_blocks: dict[int, dict] = {}
@@ -2662,7 +4181,15 @@ def build_scene(
         if index not in visited_shapes:
             walk(index, None, identity, 0, frozenset())
 
-    return {"roots": roots, "nodes": nodes_out, "shapes": shapes_out}
+    collision = _build_collision_summary(
+        parsed, by_index, nodes_out, shapes_out
+    )
+    return {
+        "roots": roots,
+        "nodes": nodes_out,
+        "shapes": shapes_out,
+        "collision": collision,
+    }
 
 
 def find_blocks(
