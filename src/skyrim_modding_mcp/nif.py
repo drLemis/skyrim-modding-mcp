@@ -1278,6 +1278,323 @@ def _parse_ni_tri_shape_data(
     return d
 
 
+# ---------------------------------------------------------------------------
+# Skinning blocks (NiSkinInstance, NiSkinData, NiSkinPartition)
+# ---------------------------------------------------------------------------
+
+SKIN_INSTANCE_BLOCK_TYPES = frozenset(
+    {"NiSkinInstance", "BSDismemberSkinInstance"}
+)
+SKIN_BLOCK_TYPES = SKIN_INSTANCE_BLOCK_TYPES | frozenset(
+    {"NiSkinData", "NiSkinPartition"}
+)
+
+BODY_PART_FLAG_NAMES = {
+    0: "PF_EDITOR_VISIBLE",
+    8: "PF_START_NET_BONESET",
+}
+
+BODY_PART_NAMES = {
+    0: "BP_TORSO",
+    1: "BP_HEAD",
+    2: "BP_HEAD2",
+    3: "BP_LEFTARM",
+    4: "BP_LEFTARM2",
+    5: "BP_RIGHTARM",
+    6: "BP_RIGHTARM2",
+    7: "BP_LEFTLEG",
+    8: "BP_LEFTLEG2",
+    9: "BP_LEFTLEG3",
+    10: "BP_RIGHTLEG",
+    11: "BP_RIGHTLEG2",
+    12: "BP_RIGHTLEG3",
+    13: "BP_BRAIN",
+    30: "SBP_30_HEAD",
+    31: "SBP_31_HAIR",
+    32: "SBP_32_BODY",
+    33: "SBP_33_HANDS",
+    34: "SBP_34_FOREARMS",
+    35: "SBP_35_AMULET",
+    36: "SBP_36_RING",
+    37: "SBP_37_FEET",
+    38: "SBP_38_CALVES",
+    39: "SBP_39_SHIELD",
+    40: "SBP_40_TAIL",
+    41: "SBP_41_LONGHAIR",
+    42: "SBP_42_CIRCLET",
+    43: "SBP_43_EARS",
+    44: "SBP_44_DRAGON_BLOODHEAD_OR_MOD_MOUTH",
+    45: "SBP_45_DRAGON_BLOODWINGL_OR_MOD_NECK",
+    46: "SBP_46_DRAGON_BLOODWINGR_OR_MOD_CHEST_PRIMARY",
+    47: "SBP_47_DRAGON_BLOODTAIL_OR_MOD_BACK",
+    48: "SBP_48_MOD_MISC1",
+    49: "SBP_49_MOD_PELVIS_PRIMARY",
+    50: "SBP_50_DECAPITATEDHEAD",
+    51: "SBP_51_DECAPITATE",
+    52: "SBP_52_MOD_PELVIS_SECONDARY",
+    53: "SBP_53_MOD_LEG_RIGHT",
+    54: "SBP_54_MOD_LEG_LEFT",
+    55: "SBP_55_MOD_FACE_JEWELRY",
+    56: "SBP_56_MOD_CHEST_SECONDARY",
+    57: "SBP_57_MOD_SHOULDER",
+    58: "SBP_58_MOD_ARM_LEFT",
+    59: "SBP_59_MOD_ARM_RIGHT",
+    60: "SBP_60_MOD_MISC2",
+    61: "SBP_61_FX01",
+    101: "BP_SECTIONCAP_HEAD",
+    102: "BP_SECTIONCAP_HEAD2",
+    103: "BP_SECTIONCAP_LEFTARM",
+    104: "BP_SECTIONCAP_LEFTARM2",
+    105: "BP_SECTIONCAP_RIGHTARM",
+    106: "BP_SECTIONCAP_RIGHTARM2",
+    107: "BP_SECTIONCAP_LEFTLEG",
+    108: "BP_SECTIONCAP_LEFTLEG2",
+    109: "BP_SECTIONCAP_LEFTLEG3",
+    110: "BP_SECTIONCAP_RIGHTLEG",
+    111: "BP_SECTIONCAP_RIGHTLEG2",
+    112: "BP_SECTIONCAP_RIGHTLEG3",
+    113: "BP_SECTIONCAP_BRAIN",
+    130: "SBP_130_HEAD",
+    131: "SBP_131_HAIR",
+    132: "SBP_132_HAIR",
+    141: "SBP_141_LONGHAIR",
+    142: "SBP_142_CIRCLET",
+    143: "SBP_143_EARS",
+    150: "SBP_150_DECAPITATEDHEAD",
+}
+
+_INDEXED_FLAGS = {bit: name for bit, name in BODY_PART_FLAG_NAMES.items()}
+
+
+def _indexed_flags(value: int, names: dict[int, str]) -> dict[str, Any]:
+    active = [
+        name for bit, name in sorted(names.items()) if value & (1 << bit)
+    ]
+    return {"raw": f"0x{value & 0xFFFFFFFF:08X}", "active": active}
+
+
+def _parse_ni_transform(r: _Reader) -> dict[str, Any]:
+    rotation = [r.f32() for _ in range(9)]
+    translation = _vec3(r)
+    scale = r.f32()
+    d: dict[str, Any] = {}
+    if any(value != 0 for value in translation):
+        d["translation"] = translation
+    if rotation != [1.0, 0, 0, 0, 1.0, 0, 0, 0, 1.0]:
+        d["rotation"] = rotation
+    if scale != 1.0:
+        d["scale"] = scale
+    return d
+
+
+def _parse_ni_skin_instance(
+    r: _Reader, strings: list[str], dismember: bool
+) -> dict[str, Any]:
+    d: dict[str, Any] = {}
+    data_ref = r.ref()
+    if data_ref is not None:
+        d["skinData"] = data_ref
+    partition_ref = r.ref()
+    if partition_ref is not None:
+        d["skinPartition"] = partition_ref
+    skeleton_root = r.ref()
+    if skeleton_root is not None:
+        d["skeletonRoot"] = skeleton_root
+    bone_count = r.u32()
+    if bone_count > 100_000:
+        raise NifError(f"skin bone count {bone_count} is unreasonable")
+    bones = [r.ref() for _ in range(bone_count)]
+    d["bones"] = bones
+    if dismember:
+        part_count = r.u32()
+        if part_count > 100_000:
+            raise NifError(f"dismember partition count {part_count} is unreasonable")
+        partitions = []
+        for _ in range(part_count):
+            flags = r.u16()
+            body_part = r.u16()
+            partitions.append(
+                {
+                    "flags": _indexed_flags(flags, _INDEXED_FLAGS),
+                    "bodyPart": body_part,
+                    "bodyPartName": _enum_name(BODY_PART_NAMES, body_part),
+                }
+            )
+        d["partitions"] = partitions
+    return d
+
+
+def _parse_ni_skin_data(
+    r: _Reader, strings: list[str], want_weights: bool
+) -> dict[str, Any]:
+    d: dict[str, Any] = {}
+    transform = _parse_ni_transform(r)
+    if transform:
+        d["skinTransform"] = transform
+    bone_count = r.u32()
+    if bone_count > 100_000:
+        raise NifError(f"skin data bone count {bone_count} is unreasonable")
+    has_weights = r.bool_()
+    d["boneCount"] = bone_count
+    d["hasVertexWeights"] = has_weights
+    bones: list[dict[str, Any]] = []
+    for _ in range(bone_count):
+        bone: dict[str, Any] = {}
+        bone_transform = _parse_ni_transform(r)
+        if bone_transform:
+            bone["skinTransform"] = bone_transform
+        center = _vec3(r)
+        radius = r.f32()
+        bone["boundingSphere"] = {"center": center, "radius": radius}
+        vertex_count = r.u16()
+        bone["vertexCount"] = vertex_count
+        if has_weights:
+            size = vertex_count * 6
+            if size > r.remaining():
+                raise NifError("skin bone weights exceed the NiSkinData block")
+            if want_weights:
+                weights = []
+                for _ in range(vertex_count):
+                    vertex_index = r.u16()
+                    weight = r.f32()
+                    weights.append([vertex_index, weight])
+                bone["vertexWeights"] = weights
+            else:
+                r.take(size)
+        bones.append(bone)
+    if bones:
+        d["bones"] = bones
+    return d
+
+
+def _parse_ni_skin_partition(
+    r: _Reader,
+    strings: list[str],
+    want_data: bool,
+    stream: int,
+) -> dict[str, Any]:
+    d: dict[str, Any] = {}
+    partition_count = r.u32()
+    if partition_count > 100_000:
+        raise NifError(f"skin partition count {partition_count} is unreasonable")
+    d["partitionCount"] = partition_count
+    is_sse = stream == 100
+    if is_sse:
+        data_size = r.u32()
+        vertex_size = r.u32()
+        vertex_desc = r.u64()
+        d["dataSize"] = data_size
+        d["vertexSize"] = vertex_size
+        d["vertexDesc"] = f"0x{vertex_desc:016X}"
+        attrs = (vertex_desc >> 44) & 0xFFF
+        if attrs:
+            d["vertexAttributes"] = _attr_names(attrs)
+        if vertex_size > 0:
+            d["vertexCount"] = data_size // vertex_size
+        if data_size > r.remaining():
+            raise NifError("skin partition vertex data exceeds the block")
+        if data_size:
+            r.take(data_size)
+    partitions: list[dict[str, Any]] = []
+    for _ in range(partition_count):
+        vertex_count = r.u16()
+        triangle_count = r.u16()
+        bone_count = r.u16()
+        strip_count = r.u16()
+        weights_per_vertex = r.u16()
+        entry: dict[str, Any] = {
+            "vertexCount": vertex_count,
+            "triangleCount": triangle_count,
+            "boneCount": bone_count,
+            "stripCount": strip_count,
+            "weightsPerVertex": weights_per_vertex,
+        }
+        if bone_count:
+            size = bone_count * 2
+            if size > r.remaining():
+                raise NifError("skin partition bones exceed the block")
+            entry["bones"] = [r.u16() for _ in range(bone_count)]
+        has_vertex_map = r.bool_()
+        if has_vertex_map:
+            size = vertex_count * 2
+            if size > r.remaining():
+                raise NifError("skin partition vertex map exceeds the block")
+            if want_data:
+                entry["vertexMap"] = [r.u16() for _ in range(vertex_count)]
+            else:
+                r.take(size)
+        has_vertex_weights = r.bool_()
+        if has_vertex_weights:
+            size = vertex_count * weights_per_vertex * 4
+            if size > r.remaining():
+                raise NifError("skin partition weights exceed the block")
+            if want_data:
+                entry["vertexWeights"] = [
+                    [r.f32() for _ in range(weights_per_vertex)]
+                    for _ in range(vertex_count)
+                ]
+            else:
+                r.take(size)
+        strip_lengths = [r.u16() for _ in range(strip_count)]
+        if strip_count:
+            entry["stripLengths"] = strip_lengths
+        has_faces = r.bool_()
+        if has_faces:
+            if strip_count:
+                total = sum(strip_lengths)
+                size = total * 2
+                if size > r.remaining():
+                    raise NifError("skin partition strips exceed the block")
+                if want_data:
+                    entry["strips"] = [
+                        [r.u16() for _ in range(length)]
+                        for length in strip_lengths
+                    ]
+                else:
+                    r.take(size)
+            else:
+                size = triangle_count * 6
+                if size > r.remaining():
+                    raise NifError("skin partition triangles exceed the block")
+                if want_data:
+                    raw = r.take(size)
+                    indices = array("H")
+                    indices.frombytes(raw)
+                    if sys.byteorder != "little":
+                        indices.byteswap()
+                    entry["triangles"] = [
+                        [indices[i], indices[i + 1], indices[i + 2]]
+                        for i in range(0, len(indices), 3)
+                    ]
+                else:
+                    r.take(size)
+        has_bone_indices = r.bool_()
+        if has_bone_indices:
+            size = vertex_count * weights_per_vertex
+            if size > r.remaining():
+                raise NifError("skin partition bone indices exceed the block")
+            raw = r.take(size)
+            if want_data and weights_per_vertex:
+                entry["boneIndices"] = [
+                    list(raw[index * weights_per_vertex : (index + 1) * weights_per_vertex])
+                    for index in range(vertex_count)
+                ]
+        # Skyrim and SSE store LOD and shared vertex flags per partition.
+        entry["lodLevel"] = r.u8()
+        entry["globalVB"] = r.bool_()
+        if is_sse:
+            vertex_desc = r.u64()
+            entry["vertexDesc"] = f"0x{vertex_desc:016X}"
+            size = triangle_count * 6
+            if size > r.remaining():
+                raise NifError("skin partition triangle copy exceeds the block")
+            r.take(size)
+        partitions.append(entry)
+    if partitions:
+        d["partitions"] = partitions
+    return d
+
+
 PARSERS: dict[str, Any] = {
     "NiTextureTransformController": _parse_texture_transform_controller,
     "BSEffectShaderPropertyFloatController": _parse_effect_float_controller,
@@ -1351,8 +1668,11 @@ def parse_nif(
     material refs. Pass include_bounds=True to walk vertices and validate
     triangles, which adds computed bounds. Pass geometry_fields with any of
     positions, uvs, normals, tangents, colors, skin, and triangles to include
-    raw per-vertex or index arrays for geometry blocks. Pass scene=True to also
-    decode node blocks for build_scene().
+    raw per-vertex or index arrays for geometry blocks. The skin field also
+    decodes raw NiSkinData and NiSkinPartition weights, bone indices, and
+    triangle arrays. Pass scene=True to also decode node blocks for
+    build_scene(). Skin instance, skin data, and skin partition blocks are
+    decoded as metadata for both normal and scene parses.
     """
     want = frozenset(geometry_fields or ())
     scan_data = bool(include_bounds or want)
@@ -1426,10 +1746,12 @@ def parse_nif(
         parser = PARSERS.get(block_type)
         is_geometry = block_type in GEOMETRY_BLOCK_TYPES
         is_node = scene and block_type in NODE_BLOCK_TYPES
+        is_skin = block_type in SKIN_BLOCK_TYPES
         if (
             parser is None
             and not is_geometry
             and not is_node
+            and not is_skin
             and block_type != "NiTriShapeData"
         ):
             continue
@@ -1437,6 +1759,16 @@ def parse_nif(
             reader = _Reader(block_bytes)
             if is_node:
                 fields = _parse_ni_node(reader, strings)
+            elif block_type in SKIN_INSTANCE_BLOCK_TYPES:
+                fields = _parse_ni_skin_instance(
+                    reader, strings, block_type == "BSDismemberSkinInstance"
+                )
+            elif block_type == "NiSkinData":
+                fields = _parse_ni_skin_data(reader, strings, "skin" in want)
+            elif block_type == "NiSkinPartition":
+                fields = _parse_ni_skin_partition(
+                    reader, strings, "skin" in want, bs_version
+                )
             elif block_type == "BSDynamicTriShape":
                 fields = _parse_dynamic_tri_shape(reader, strings, want, scan_data)
             elif block_type == "BSSubIndexTriShape":
@@ -1618,6 +1950,9 @@ def enrich_block(parsed: dict, block: dict, by_index: dict[int, dict] | None = N
             "textureSet",
             "shader",
             "skin",
+            "skinData",
+            "skinPartition",
+            "skeletonRoot",
             "alphaProperty",
             "geometryData",
         ):
@@ -1635,6 +1970,16 @@ def enrich_block(parsed: dict, block: dict, by_index: dict[int, dict] | None = N
         anim = _resolve_float_animation(parsed, by_index, data.get("interpolator"))
         if anim is not None:
             out["animation"] = anim
+
+    if block_type in SKIN_INSTANCE_BLOCK_TYPES:
+        for key in ("skinData", "skinPartition", "skeletonRoot"):
+            if data.get(key) is not None:
+                out[key] = _ref_info(parsed, data.get(key))
+        if "bones" in data:
+            out["bones"] = [
+                _ref_info(parsed, bone) or {"index": bone}
+                for bone in data.get("bones", [])
+            ]
 
     if block_type in GEOMETRY_BLOCK_TYPES:
         if data.get("shader") is not None:
@@ -1963,13 +2308,216 @@ def _scene_shader(
     return info
 
 
-def build_scene(parsed: dict) -> dict[str, Any]:
+DEFAULT_MAX_SKIN_BONES = 128
+DEFAULT_MAX_SKIN_PARTITIONS = 64
+
+
+def _cap_value(value: Any, default: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = default
+    return max(1, min(number, maximum))
+
+
+def _skin_bone_entry(parsed: dict, slot: int, block_index: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {"index": slot, "block": block_index}
+    if isinstance(block_index, int) and block_index >= 0:
+        name = parsed.get("names", {}).get(str(block_index))
+        if name:
+            entry["name"] = name
+    return entry
+
+
+def resolve_skin_info(
+    parsed: dict,
+    shape_data: dict[str, Any],
+    *,
+    max_bones: int = DEFAULT_MAX_SKIN_BONES,
+    max_partitions: int = DEFAULT_MAX_SKIN_PARTITIONS,
+    max_vertices: int | None = None,
+    max_triangles: int | None = None,
+    include_partition_data: bool = False,
+    by_index: dict[int, dict] | None = None,
+) -> dict[str, Any]:
+    """Resolve a shape's skin instance, bone names, and partition data.
+
+    Returns a dictionary with hasSkin=True for a decoded skinned shape. The
+    bones list pairs each bone slot index with its NIF node block index and
+    node name. Skin partition arrays are included only when parsed with
+    geometry_fields containing skin and include_partition_data is True. Bone,
+    partition, vertex, and triangle lists are capped, and truncation flags are
+    set when data is omitted.
+    """
+    if by_index is None:
+        by_index = _block_index(parsed)
+    if shape_data.get("skin") is None:
+        return {"hasSkin": False}
+    try:
+        instance_index = int(shape_data["skin"])
+    except (TypeError, ValueError):
+        return {"hasSkin": False}
+    instance_block = by_index.get(instance_index)
+    if (
+        instance_block is None
+        or instance_block.get("error")
+        or instance_block.get("type") not in SKIN_INSTANCE_BLOCK_TYPES
+    ):
+        return {
+            "hasSkin": False,
+            "index": instance_index,
+            "reason": "skin instance block is missing or not decoded",
+        }
+    instance_data = instance_block.get("data", {})
+    bone_cap = _cap_value(max_bones, DEFAULT_MAX_SKIN_BONES, 4096)
+    partition_cap = _cap_value(
+        max_partitions, DEFAULT_MAX_SKIN_PARTITIONS, 1024
+    )
+    info: dict[str, Any] = {
+        "hasSkin": True,
+        "index": instance_index,
+        "type": instance_block["type"],
+    }
+    truncated = False
+    bones_truncated = False
+    if instance_data.get("skeletonRoot") is not None:
+        info["skeletonRoot"] = _ref_info(parsed, instance_data["skeletonRoot"])
+
+    raw_bones = instance_data.get("bones")
+    bone_refs = raw_bones if isinstance(raw_bones, list) else []
+    info["boneCount"] = len(bone_refs)
+    bones = [
+        _skin_bone_entry(parsed, slot, block_index)
+        for slot, block_index in enumerate(bone_refs[:bone_cap])
+    ]
+    info["bones"] = bones
+    if len(bone_refs) > bone_cap:
+        bones_truncated = True
+        truncated = True
+
+    dismember = instance_data.get("partitions")
+    if isinstance(dismember, list):
+        info["dismemberPartitions"] = dismember[:partition_cap]
+        if len(dismember) > partition_cap:
+            info["dismemberPartitionsTruncated"] = True
+            truncated = True
+
+    data_index = instance_data.get("skinData")
+    if data_index is not None:
+        data_info = _ref_info(parsed, data_index) or {"index": data_index}
+        data_block = by_index.get(data_index) if isinstance(data_index, int) else None
+        if (
+            data_block is not None
+            and not data_block.get("error")
+            and data_block.get("type") == "NiSkinData"
+        ):
+            data_body = data_block.get("data", {})
+            for key in ("boneCount", "hasVertexWeights", "skinTransform"):
+                if key in data_body:
+                    data_info[key] = data_body[key]
+        info["skinData"] = data_info
+
+    partition_index = instance_data.get("skinPartition")
+    if partition_index is not None:
+        partition_info = _ref_info(parsed, partition_index) or {
+            "index": partition_index
+        }
+        partition_block = (
+            by_index.get(partition_index) if isinstance(partition_index, int) else None
+        )
+        partition_body: dict[str, Any] = {}
+        if (
+            partition_block is not None
+            and not partition_block.get("error")
+            and partition_block.get("type") == "NiSkinPartition"
+        ):
+            partition_body = partition_block.get("data", {})
+        raw_partitions = partition_body.get("partitions")
+        if not isinstance(raw_partitions, list):
+            raw_partitions = []
+        partition_count = partition_body.get("partitionCount", len(raw_partitions))
+        partition_info["partitionCount"] = partition_count
+        for key in (
+            "dataSize",
+            "vertexSize",
+            "vertexCount",
+            "vertexDesc",
+            "vertexAttributes",
+        ):
+            if key in partition_body:
+                partition_info[key] = partition_body[key]
+        info["skinPartition"] = partition_info
+        info["partitionCount"] = partition_count
+        partitions_out: list[dict[str, Any]] = []
+        for part_index, source in enumerate(raw_partitions[:partition_cap]):
+            if not isinstance(source, dict):
+                continue
+            entry: dict[str, Any] = {
+                "index": part_index,
+                "vertexCount": source.get("vertexCount", 0),
+                "triangleCount": source.get("triangleCount", 0),
+                "boneCount": source.get("boneCount", 0),
+                "weightsPerVertex": source.get("weightsPerVertex", 0),
+            }
+            if source.get("stripCount"):
+                entry["stripCount"] = source["stripCount"]
+            if source.get("lodLevel"):
+                entry["lodLevel"] = source["lodLevel"]
+            if source.get("globalVB"):
+                entry["globalVB"] = True
+            part_bones = source.get("bones")
+            if isinstance(part_bones, list):
+                entry["bones"] = part_bones[:bone_cap]
+                if len(part_bones) > bone_cap:
+                    entry["bonesTruncated"] = True
+                    bones_truncated = True
+                    truncated = True
+            if include_partition_data:
+                for key in ("vertexMap", "vertexWeights", "boneIndices"):
+                    value = source.get(key)
+                    if isinstance(value, list):
+                        if max_vertices is not None and len(value) > int(max_vertices):
+                            entry[key] = value[: int(max_vertices)]
+                            entry["verticesTruncated"] = True
+                            truncated = True
+                        else:
+                            entry[key] = value
+                triangles = source.get("triangles")
+                if isinstance(triangles, list):
+                    if max_triangles is not None and len(triangles) > int(max_triangles):
+                        entry["triangles"] = triangles[: int(max_triangles)]
+                        entry["trianglesTruncated"] = True
+                        truncated = True
+                    else:
+                        entry["triangles"] = triangles
+                if "strips" in source:
+                    entry["strips"] = source["strips"]
+            partitions_out.append(entry)
+        if partitions_out:
+            info["partitions"] = partitions_out
+        if len(raw_partitions) > partition_cap:
+            info["partitionsTruncated"] = True
+            truncated = True
+    if bones_truncated:
+        info["bonesTruncated"] = True
+    if truncated:
+        info["truncated"] = True
+    return info
+
+
+def build_scene(
+    parsed: dict,
+    *,
+    max_bones: int = DEFAULT_MAX_SKIN_BONES,
+    max_partitions: int = DEFAULT_MAX_SKIN_PARTITIONS,
+) -> dict[str, Any]:
     """Build the node tree, shape placements, and world-space bounds.
 
     The parser must run with scene=True and include_bounds=True so node blocks
     and shape-local bounds are present. Transform rotations use the NIF
     column-major 3x3 order. World bounds are axis-aligned boxes around the
-    transformed shape-local bounding box corners.
+    transformed shape-local bounding box corners. Skinned shapes include bone
+    names and indices; unskinned shapes set hasSkin=false and skin=null.
     """
     by_index = _block_index(parsed)
     node_blocks: dict[int, dict] = {}
@@ -2086,8 +2634,15 @@ def build_scene(parsed: dict) -> dict[str, Any]:
                         "castShadows": shader.get("castShadows"),
                         "receivesShadows": shader.get("receivesShadows"),
                     }
-            if data.get("skin") is not None:
-                entry["skin"] = _ref_info(parsed, int(data["skin"]))
+            skin_info = resolve_skin_info(
+                parsed,
+                data,
+                max_bones=max_bones,
+                max_partitions=max_partitions,
+                by_index=by_index,
+            )
+            entry["hasSkin"] = bool(skin_info.get("hasSkin"))
+            entry["skin"] = skin_info if skin_info.get("hasSkin") else None
             if data.get("alphaProperty") is not None:
                 entry["alphaProperty"] = _ref_info(
                     parsed, int(data["alphaProperty"])
