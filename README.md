@@ -275,11 +275,10 @@ It decodes these block types by exact block size and verifies that the parser co
 | Modern geometry | `BSTriShape`, `BSDynamicTriShape`, `BSSubIndexTriShape` |
 | Legacy geometry | `NiTriShape`, `BSLODTriShape`, `NiTriShapeData` |
 
-Unknown blocks such as skin, collision, and particle system data are skipped by their recorded byte size.
+Unknown blocks outside the decoded set are skipped by their recorded byte size.
 Vanilla UV scroll comes from shader float controllers, not `NiTextureTransformController`.
-In all 26,337 archived NIF files of the reference install, every decoded block consumed its full block size.
-The audit script also checks loose files: 38,369 NIFs and 534,833 decoded blocks total, with zero failures.
-Four community-edited loose meshes carry a stale or garbage data size word. The parser trusts the descriptor-derived vertex and triangle size in that case when the block has room.
+The audit script checks every decoded block against its recorded byte size and reports totals for archived and loose NIFs.
+Some community-edited loose meshes can carry a stale or garbage data size word. The parser trusts the descriptor-derived vertex and triangle size in that case when the block has room.
 
 ### Geometry
 
@@ -349,13 +348,13 @@ Requesting an exact type that exists in the file but is not decoded returns its 
 `skyrim_script_source` and `skyrim_search_scripts` read loose `.psc` source text that the server stores in SQLite.
 No script is extracted or parsed during a tool call.
 
-### Index coverage on the reference install
+### Index coverage
 
-- 16,272 compiled scripts parsed: 16,205 from 10 archives plus 67 loose files under `Data\Scripts`.
-- 70,713 functions, 65,009 properties, and 68,343 variables indexed.
-- 14,370 loose `.psc` source files indexed: 14,307 under `source\scripts` and 63 under `Scripts\Source`.
-- Zero PEX parse failures. Two loose scripts from MfgConsole use a little-endian object size written by a community compiler. The reader accepts that variant.
-- Full PEX plus PSC build took about 27 seconds in the background. The database grew by about 55 MB, to 278 MB.
+- The index parses compiled `.pex` files from loose files and archives.
+- It stores functions, properties, and variables for each compiled script.
+- It indexes loose `.psc` source files from Data.
+- Some community-compiled scripts use a little-endian object size. The reader accepts that variant.
+- Build time and database growth depend on the number of scripts, sources, archives, and active plugins.
 
 ### PEX reader
 
@@ -375,7 +374,7 @@ All source names for a script appear in `sources` when more than one exists.
 
 `skyrim_script_info` returns the parent class, properties with `flags` such as `["read", "write", "auto"]`, variables with defaults, and functions.
 Each function carries `name`, `state` (when not default), `returnType`, `params` as `"name: Type"` strings, `native` and `global` flags when set, doc text, bytecode `calls`, and debug source `lines` when present.
-The loose `Quest.pex` override is selected ahead of the archive copy. It has 68 functions; the archive copy has 60.
+The loose `Quest.pex` override is selected ahead of the archive copy.
 
 Find scripts with combined filters:
 
@@ -385,10 +384,11 @@ Find scripts with combined filters:
 
 Filters:
 - `query`: script name substring.
-- `extends`: direct and transitive subclasses. The reference install has 2,073 scripts that extend `Quest` through any chain.
-- `has_function`: exact function or event name on the script, such as `OnInit` or `OnActivate`. 22 scripts define `OnPlayerLoadGame`.
+- `extends`: direct and transitive subclasses, for example `Quest`.
+- `has_function`: exact function or event name on the script, such as `OnInit` or `OnActivate`.
 - `has_property`: exact property name.
-- `calls`: substring of a call target inside compiled bytecode. 261 scripts call `RegisterForSingleUpdate`.
+- `calls`: substring of a call target inside compiled bytecode.
+- Result counts depend on the active load order and installed mods.
 
 Call targets come from `callmethod`, `callparent`, and `callstatic` instructions.
 A method call is stored by function name, a parent call as `parent.Name`, and a static call as `Class.Function`.
@@ -409,7 +409,7 @@ Call it again with `start_line` set to `endLine + 1` to read more.
 
 `skyrim_search_scripts` scans the indexed text in SQLite and returns each match with path, line number, and a trimmed line.
 Plain text search is case-insensitive by default. Set `regex=true` for a Python regular expression or `case_sensitive=true` for exact case.
-The example search took about 0.14 seconds.
+Search time depends on the number of indexed source files and the query.
 
 Use the source tools together with the metadata tools.
 `skyrim_script_info` tells you the signature and call list of a function.
@@ -454,10 +454,10 @@ Each result groups all plugin copies of one referencing record:
         "refId": "0x000C350D",
         "signature": "WRLD",
         "editorId": "KatariahWorld",
-        "winningPlugin": "unofficial skyrim special edition patch.esp",
+        "winningPlugin": "ExamplePatch.esp",
         "hits": [
           {"plugin": "Skyrim.esm", "subrecords": ["NAM2"]},
-          {"plugin": "unofficial skyrim special edition patch.esp", "fields": ["Water"], "subrecords": ["NAM2"]}
+          {"plugin": "ExamplePatch.esp", "fields": ["Water"], "subrecords": ["NAM2"]}
         ]
       },
       {
@@ -473,20 +473,20 @@ Each result groups all plugin copies of one referencing record:
 
 Other verified examples:
 - `skyrim_find_references("0x000EBEB5", signature="REFR")` returns only `FXNecroTendrilRingRef` with field `Base` and subrecord `NAME`.
-- `skyrim_find_references("000EBEBF")` returns quest `DA09` with `VMAD` hits in `Skyrim.esm`, `Update.esm`, and the unofficial patch.
+- `skyrim_find_references("000EBEBF")` returns quest `DA09` with `VMAD` hits in `Skyrim.esm`, `Update.esm`, and an override plugin.
 
 Performance and cache:
-- With bounds, a cold uncached scan searches whole plugin files with chunked `mmap.find` calls and maps candidates with `bisect`. A warm repeat uses the `ref_cache` table and took about 1 to 3 ms.
-- On the reference install, a cold uncached scan for a fresh target with bounds on a warm disk scanned 15 plugins and 1,250,214 records in about 3.2 seconds. Most of that time is `zlib` decompression of about 113,000 compressed records. A signature filter skips nonmatching compressed records.
-- The first scan with missing bounds includes the one-time bounds build. Each bounds file is about 33 bytes per record; the 17 files for the reference install totaled 41,257,707 bytes (about 41 MB).
-- Building all missing bounds during a reconcile with no other index changes took about 6.2 seconds on the reference install.
+- With bounds, a cold uncached scan searches whole plugin files with chunked `mmap.find` calls and maps candidates with `bisect`. A warm repeat uses the `ref_cache` table and returns from SQLite.
+- Cold scan time depends on active plugin count, record count, compressed record count, and disk cache state. A signature filter skips nonmatching compressed records.
+- The first scan with missing bounds includes the one-time bounds build. Each bounds file takes about 33 bytes per record, so total size scales with the active plugin record count.
+- Building missing bounds during a reconcile also scales with the size of the active plugins.
 - Results are cached in the `ref_cache` table, keyed by target, signature filter, and a hash of plugin sizes, mtimes, load order, and master lists.
 - The stored result list holds up to 3,000 referencing records before it reports a truncation.
 
 Lock handling:
 - Every Engine tool method acquires the engine lock internally. `server._call` does not add a second outer lock.
 - `skyrim_find_references` resolves the target, checks the cache, and snapshots plugin rows under the lock. It releases the lock for bounds loading and raw file scanning, then re-acquires it for candidate verification, plugin handle access, SQLite reads and writes, and the cache write.
-- A slow cold reverse-reference scan does not block other tool calls such as `skyrim_status` or `skyrim_script_source`. While a fresh scan ran for about 4.8 seconds, a concurrent `skyrim_script_source` call returned in under 1 ms. SQLite access stays under the engine lock because the store shares one connection.
+- A slow cold reverse-reference scan does not block other tool calls such as `skyrim_status` or `skyrim_script_source`. SQLite access stays under the engine lock because the store shares one connection.
 
 Limits:
 - The scanner covers active plugins in the load order. It does not scan inactive plugins or BSA contents.
@@ -521,12 +521,12 @@ Cache files:
 Rebuild rules:
 - Each plugin or archive is checked by size and mtime in nanoseconds. Unchanged files are skipped.
 - A changed file replaces only its own rows inside one transaction.
-- The first build for the reference install took about 110 seconds for 17 plugins, 1.25 million records, 30 archives, and 181 thousand entries. The database is about 279 MB after checkpoint.
-- A typical incremental change reindexes one small development plugin in well under a second.
-- Decoded record fields are cached in memory and in `object_cache`. A repeat `skyrim_fields` call returns in about 1 ms.
-- Parsed NIF data is cached in memory and in `nif_cache`. A cold waterfall mesh took about 40 ms to extract and parse. A warm summary or query took under 1 ms.
-- Compiled PEX metadata is stored in normalized tables during background indexing. `skyrim_script_info` took about 8 ms, and index-backed `skyrim_find_scripts` filters took 0.17 to 0.6 seconds.
-- Loose `.psc` text is read once during background indexing with a 16-thread reader, then stored in `psc_sources`. Source reads and text searches take 1 to 150 ms after that.
+- The first build time and database size depend on the number of active plugins, records, archives, entries, loose scripts, and feature caches. Later starts reuse the cache unless files change.
+- A typical incremental change reindexes one small development plugin.
+- Decoded record fields are cached in memory and in `object_cache`. Repeat `skyrim_fields` calls return from cache.
+- Parsed NIF data is cached in memory and in `nif_cache`. Repeat summaries and queries return from cache. Raw geometry calls parse the file again.
+- Compiled PEX metadata is stored in normalized tables during background indexing. `skyrim_script_info` reads SQLite directly.
+- Loose `.psc` text is read once during background indexing with a 16-thread reader, then stored in `psc_sources`. Source reads and text searches read SQLite after that.
 - Index phases appear in `skyrim_status.indexing`: `plugins`, `bounds`, `archives`, `pex`, `psc`, then `done`. Tool replies include an `indexing` object while a build runs.
 - Open plugin handles use an LRU limit of four. Resolve and search calls read SQLite only.
 - The build runs in a background thread. `skyrim_configure` waits up to 20 seconds, then returns status. Tool replies include `indexing` while it runs.
@@ -559,8 +559,8 @@ Set `SKYRIM_MODDING_MCP_HOME` to test the real home cache.
 `scripts/audit_vanilla.py` scans every `.nif` and `.pex` entry in the Data archives plus loose files.
 It fails on any parse error or incomplete decoded NIF block and exits with code 1.
 FaceGen trailing bytes stay informational.
-The reference install passed with 38,369 NIFs, 534,833 decoded blocks, 16,272 PEX files, and zero failures.
-`--json` prints one machine-readable object. Desktop runs took about 54 to 270 seconds depending on disk cache state.
+The audit script exits with code 0 when every decoded NIF block and PEX file parses cleanly. Counts depend on installed plugins, archives, loose files, and mods.
+`--json` prints one machine-readable object. Run time depends on archive count, NIF count, and disk cache state.
 
 ## License
 
