@@ -53,6 +53,7 @@ from .nif import summarize as summarize_nif
 from .textures import DdsError, parse_dds
 
 NIF_CACHE_PREFIX = "nif:v2:"
+NIF_SCENE_CACHE_VERSION = "scene-collision-1"
 from .references import bounds_file_path, scan_plugin_references
 from . import script_graph
 from .vmad import VmadError, format_vmad, parse_vmad
@@ -1941,7 +1942,11 @@ class Engine:
                 "Use skyrim_asset_resolve to check the path."
             )
 
-        cache_prefix = f"{NIF_CACHE_PREFIX}scene:" if scene else NIF_CACHE_PREFIX
+        cache_prefix = (
+            f"{NIF_CACHE_PREFIX}scene:{NIF_SCENE_CACHE_VERSION}:"
+            if scene
+            else NIF_CACHE_PREFIX
+        )
         if chosen_loose:
             try:
                 st = loose_path.stat()
@@ -2062,6 +2067,10 @@ class Engine:
                 path, archive, scene=True
             )
             scene = build_nif_scene(parsed)
+            collision = scene.get(
+                "collision",
+                {"objects": [], "bodies": [], "shapes": [], "unsupported": []},
+            )
             fmt = parsed.get("format", {})
             out: dict[str, Any] = {
                 "ok": True,
@@ -2076,6 +2085,13 @@ class Engine:
                 "shapeCount": len(scene["shapes"]),
                 "nodes": scene["nodes"],
                 "shapes": scene["shapes"],
+                "collisionObjectCount": len(collision.get("objects", [])),
+                "collisionBodyCount": len(collision.get("bodies", [])),
+                "collisionShapeCount": len(collision.get("shapes", [])),
+                "collisionUnsupportedCount": len(
+                    collision.get("unsupported", [])
+                ),
+                "collision": collision,
             }
             if requested_path is not None:
                 out["requestedPath"] = requested_path

@@ -19,6 +19,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         nodes lists each node in tree order with index, type, optional name, parent, depth, children, local transform, and world transform. A transform has translation, rotation in NIF column-major order, and scale.
         shapes lists each geometry shape with index, type, optional name, parent node, parentName, depth, local transform, world transform, shape-local bounds, worldBounds, resolved shader with castShadows and receivesShadows, shadowFlags, and skin, alphaProperty, and geometryData refs when present.
         worldBounds reflect the node and shape transforms over the shape-local bounding box corners.
+        collision lists linked collision objects, bodies, and shapes. Each collision shape reports its type, bounds, and collision material name when present. Raw hull vertex and triangle arrays are omitted. Unsupported collision blocks appear as explicit entries in collision.unsupported.
         """
         return call(
             ctx,
