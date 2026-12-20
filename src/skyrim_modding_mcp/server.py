@@ -21,6 +21,8 @@ INSTRUCTIONS = """\
 This server answers questions about Skyrim Special Edition object data from a local SQLite index.
 Use it instead of reading plugin or BSA bytes in the conversation.
 
+Naming: the MCP server is named "skyrim-modding". Tool names use the "skyrim_" prefix and underscores, for example skyrim_status. Use the exact tool names from the tool list.
+
 Workflow:
 1. Call skyrim_status first on a new session. If configured is false, call skyrim_configure with the Skyrim install folder.
 2. skyrim_resolve converts a console RefID or FormID into a record identity and its base object. It also accepts an exact EditorID. model is the record model path. modelAssetPath is the Data-relative path with the meshes/ prefix.

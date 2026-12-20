@@ -3,6 +3,8 @@
 <!-- mcp-name: io.github.drLemis/skyrim-modding-mcp -->
 
 An MCP server for Skyrim Special Edition mod development.
+
+The MCP server name is `skyrim-modding`. Tool names use the `skyrim_` prefix and underscores, for example `skyrim_status`. Use the exact tool names from the tool list.
 It answers questions from a local SQLite index and returns compact JSON, so agents do not parse binary plugin, archive, mesh, or script bytes in the conversation.
 
 Coverage:
