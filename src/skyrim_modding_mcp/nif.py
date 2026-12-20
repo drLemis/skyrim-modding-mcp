@@ -654,6 +654,20 @@ GEOMETRY_BLOCK_TYPES = frozenset(
     }
 )
 
+# Scene-graph node types. Each block starts with the NiAVObject fields, then
+# the NiNode children and effects arrays. Derived node types may add trailing
+# fields after the base NiNode prefix.
+NODE_BLOCK_TYPES = frozenset(
+    """
+    AvoidNode BSBlastNode BSDamageStage BSDebrisNode BSDistantObjectInstancedNode
+    BSFadeNode BSLeafAnimNode BSMasterParticleSystem BSMultiBoundNode BSOrderedNode
+    BSRangeNode BSTreeNode BSValueNode CsNiNode FxButton FxRadioButton FxWidget
+    JPSJigsawNode NiBSAnimationNode NiBSParticleNode NiBillboardNode NiBone
+    NiCollisionSwitch NiLODNode NiNode NiRoom NiRoomGroup NiSortAdjustNode
+    NiSwitchNode NiWall RootCollisionNode
+    """.split()
+)
+
 GEOMETRY_ARRAY_KEYS = (
     "positions",
     "uvs",
@@ -866,6 +880,23 @@ def _parse_ni_av_object(r: _Reader, strings: list[str]) -> dict:
         d["scale"] = scale
     if collision is not None:
         d["collision"] = collision
+    return d
+
+
+def _parse_ni_node(r: _Reader, strings: list[str]) -> dict:
+    d: dict[str, Any] = _parse_ni_av_object(r, strings)
+    child_count = r.u32()
+    if child_count > 100_000:
+        raise NifError(f"child count {child_count} is unreasonable")
+    children = [ref for ref in (r.ref() for _ in range(child_count)) if ref is not None]
+    if children:
+        d["children"] = children
+    effect_count = r.u32()
+    if effect_count > 100_000:
+        raise NifError(f"effect count {effect_count} is unreasonable")
+    effects = [ref for ref in (r.ref() for _ in range(effect_count)) if ref is not None]
+    if effects:
+        d["effects"] = effects
     return d
 
 
@@ -1312,6 +1343,7 @@ def parse_nif(
     data: bytes,
     geometry_fields: frozenset[str] | set[str] | None = None,
     include_bounds: bool = False,
+    scene: bool = False,
 ) -> dict:
     """Parse a Skyrim SE NIF into a compact JSON-ready dictionary.
 
@@ -1319,7 +1351,8 @@ def parse_nif(
     material refs. Pass include_bounds=True to walk vertices and validate
     triangles, which adds computed bounds. Pass geometry_fields with any of
     positions, uvs, normals, tangents, colors, skin, and triangles to include
-    raw per-vertex or index arrays for geometry blocks.
+    raw per-vertex or index arrays for geometry blocks. Pass scene=True to also
+    decode node blocks for build_scene().
     """
     want = frozenset(geometry_fields or ())
     scan_data = bool(include_bounds or want)
@@ -1392,11 +1425,19 @@ def parse_nif(
             names[str(block_index)] = name
         parser = PARSERS.get(block_type)
         is_geometry = block_type in GEOMETRY_BLOCK_TYPES
-        if parser is None and not is_geometry and block_type != "NiTriShapeData":
+        is_node = scene and block_type in NODE_BLOCK_TYPES
+        if (
+            parser is None
+            and not is_geometry
+            and not is_node
+            and block_type != "NiTriShapeData"
+        ):
             continue
         try:
             reader = _Reader(block_bytes)
-            if block_type == "BSDynamicTriShape":
+            if is_node:
+                fields = _parse_ni_node(reader, strings)
+            elif block_type == "BSDynamicTriShape":
                 fields = _parse_dynamic_tri_shape(reader, strings, want, scan_data)
             elif block_type == "BSSubIndexTriShape":
                 fields = _parse_subindex_tri_shape(reader, strings, want, scan_data)
@@ -1758,6 +1799,315 @@ def summarize(parsed: dict) -> dict:
         out["geometryTruncated"] = True
         out["geometryTotal"] = geometry_total
     return out
+
+
+# ---------------------------------------------------------------------------
+# Scene graph and world bounds
+# ---------------------------------------------------------------------------
+
+_IDENTITY_ROTATION = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+
+def _scene_number(value: float) -> float:
+    result = round(float(value), 6)
+    return 0.0 if result == 0.0 else result
+
+
+def _scene_vector(values: Any, length: int, default: list[float]) -> list[float]:
+    if not isinstance(values, (list, tuple)) or len(values) != length:
+        return list(default)
+    out: list[float] = []
+    for value, fallback in zip(values, default):
+        try:
+            out.append(float(value))
+        except (TypeError, ValueError):
+            out.append(fallback)
+    return out
+
+
+def _local_transform(data: dict) -> dict[str, Any]:
+    scale = data.get("scale", 1.0)
+    try:
+        scale_value = float(scale)
+    except (TypeError, ValueError):
+        scale_value = 1.0
+    return {
+        "translation": _scene_vector(data.get("translation"), 3, [0.0, 0.0, 0.0]),
+        "rotation": _scene_vector(data.get("rotation"), 9, _IDENTITY_ROTATION),
+        "scale": scale_value,
+    }
+
+
+def _identity_transform() -> dict[str, Any]:
+    return {
+        "translation": [0.0, 0.0, 0.0],
+        "rotation": list(_IDENTITY_ROTATION),
+        "scale": 1.0,
+    }
+
+
+def _rotation_multiply(a: list[float], b: list[float]) -> list[float]:
+    """Multiply two 3x3 matrices stored in NIF column-major order."""
+    out = [0.0] * 9
+    for col in range(3):
+        for row in range(3):
+            out[col * 3 + row] = sum(
+                a[k * 3 + row] * b[col * 3 + k] for k in range(3)
+            )
+    return out
+
+
+def _rotation_apply(rotation: list[float], vector: list[float]) -> list[float]:
+    """Apply a NIF column-major 3x3 rotation matrix to a 3D vector."""
+    x, y, z = vector
+    return [
+        rotation[0] * x + rotation[3] * y + rotation[6] * z,
+        rotation[1] * x + rotation[4] * y + rotation[7] * z,
+        rotation[2] * x + rotation[5] * y + rotation[8] * z,
+    ]
+
+
+def _compose_transforms(parent: dict[str, Any], local: dict[str, Any]) -> dict[str, Any]:
+    """Compose parent and local NIF transforms with uniform scaling."""
+    rotation = _rotation_multiply(parent["rotation"], local["rotation"])
+    scale = parent["scale"] * local["scale"]
+    scaled_local = [component * parent["scale"] for component in local["translation"]]
+    rotated = _rotation_apply(parent["rotation"], scaled_local)
+    translation = [
+        rotated[index] + parent["translation"][index] for index in range(3)
+    ]
+    return {"translation": translation, "rotation": rotation, "scale": scale}
+
+
+def _transform_output(transform: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "translation": [_scene_number(value) for value in transform["translation"]],
+        "rotation": [_scene_number(value) for value in transform["rotation"]],
+        "scale": _scene_number(transform["scale"]),
+    }
+
+
+def _transform_point(transform: dict[str, Any], point: list[float]) -> list[float]:
+    scaled = [component * transform["scale"] for component in point]
+    rotated = _rotation_apply(transform["rotation"], scaled)
+    return [rotated[index] + transform["translation"][index] for index in range(3)]
+
+
+def _world_bounds(bounds: dict[str, Any], transform: dict[str, Any]) -> dict[str, Any] | None:
+    minimum = bounds.get("min")
+    maximum = bounds.get("max")
+    if (
+        not isinstance(minimum, (list, tuple))
+        or not isinstance(maximum, (list, tuple))
+        or len(minimum) != 3
+        or len(maximum) != 3
+    ):
+        return None
+    try:
+        mins = [float(value) for value in minimum]
+        maxs = [float(value) for value in maximum]
+    except (TypeError, ValueError):
+        return None
+    world_min = [math.inf, math.inf, math.inf]
+    world_max = [-math.inf, -math.inf, -math.inf]
+    for x in (mins[0], maxs[0]):
+        for y in (mins[1], maxs[1]):
+            for z in (mins[2], maxs[2]):
+                point = _transform_point(transform, [x, y, z])
+                for axis in range(3):
+                    if point[axis] < world_min[axis]:
+                        world_min[axis] = point[axis]
+                    if point[axis] > world_max[axis]:
+                        world_max[axis] = point[axis]
+    return {
+        "min": [_scene_number(value) for value in world_min],
+        "max": [_scene_number(value) for value in world_max],
+        "size": [
+            _scene_number(world_max[axis] - world_min[axis]) for axis in range(3)
+        ],
+    }
+
+
+def _shape_local_bounds(
+    parsed: dict, by_index: dict[int, dict], block: dict
+) -> dict[str, Any] | None:
+    data = block.get("data", {})
+    bounds = data.get("bounds")
+    if isinstance(bounds, dict):
+        return bounds
+    geometry_data = data.get("geometryData")
+    if geometry_data is not None:
+        data_block = by_index.get(int(geometry_data))
+        if data_block is not None:
+            bounds = data_block.get("data", {}).get("bounds")
+            if isinstance(bounds, dict):
+                return bounds
+    return None
+
+
+def _scene_shader(
+    parsed: dict, by_index: dict[int, dict], index: int
+) -> dict[str, Any]:
+    info = _shader_ref_info(parsed, by_index, index) or {"index": index}
+    block = by_index.get(index)
+    if block is not None and block["type"] in SHADER_PROPERTY_TYPES:
+        data = block.get("data", {})
+        for key in ("shaderFlags1", "shaderFlags2"):
+            if isinstance(data.get(key), dict):
+                info[key] = data[key]
+        flags1 = data.get("shaderFlags1")
+        if isinstance(flags1, dict):
+            active = flags1.get("active", [])
+            info.setdefault("castShadows", "Cast_Shadows" in active)
+            info.setdefault("receivesShadows", "Recieve_Shadows" in active)
+    return info
+
+
+def build_scene(parsed: dict) -> dict[str, Any]:
+    """Build the node tree, shape placements, and world-space bounds.
+
+    The parser must run with scene=True and include_bounds=True so node blocks
+    and shape-local bounds are present. Transform rotations use the NIF
+    column-major 3x3 order. World bounds are axis-aligned boxes around the
+    transformed shape-local bounding box corners.
+    """
+    by_index = _block_index(parsed)
+    node_blocks: dict[int, dict] = {}
+    shape_blocks: dict[int, dict] = {}
+    for index, block in by_index.items():
+        if block.get("error"):
+            continue
+        if block["type"] in NODE_BLOCK_TYPES:
+            node_blocks[index] = block
+        elif block["type"] in GEOMETRY_BLOCK_TYPES:
+            shape_blocks[index] = block
+
+    parsed_names = parsed.get("names", {})
+
+    def block_name(block: dict) -> str | None:
+        data = block.get("data", {})
+        name = data.get("name") or parsed_names.get(str(block["index"]))
+        return str(name) if name else None
+
+    node_names: dict[int, str] = {}
+    for index, block in node_blocks.items():
+        name = block_name(block)
+        if name:
+            node_names[index] = name
+
+    raw_roots = parsed.get("format", {}).get("roots", [])
+    roots: list[int] = []
+    for value in raw_roots if isinstance(raw_roots, list) else []:
+        if isinstance(value, int) and value not in roots:
+            roots.append(value)
+
+    nodes_out: list[dict[str, Any]] = []
+    shapes_out: list[dict[str, Any]] = []
+    visited_nodes: set[int] = set()
+    visited_shapes: set[int] = set()
+    identity = _identity_transform()
+
+    def walk(
+        index: int,
+        parent_node: int | None,
+        parent_world: dict[str, Any],
+        depth: int,
+        path: frozenset[int],
+    ) -> None:
+        if index in path:
+            return
+        block = by_index.get(index)
+        if block is None:
+            return
+        if index in node_blocks:
+            if index in visited_nodes:
+                return
+            visited_nodes.add(index)
+            data = block.get("data", {})
+            local = _local_transform(data)
+            world = _compose_transforms(parent_world, local)
+            child_refs = data.get("children") or []
+            children = [
+                int(child)
+                for child in child_refs
+                if isinstance(child, int) and child in by_index
+            ]
+            entry: dict[str, Any] = {
+                "index": index,
+                "type": block["type"],
+            }
+            name = block_name(block)
+            if name:
+                entry["name"] = name
+            entry.update(
+                {
+                    "parent": parent_node,
+                    "depth": depth,
+                    "children": children,
+                    "local": _transform_output(local),
+                    "world": _transform_output(world),
+                }
+            )
+            nodes_out.append(entry)
+            next_path = path | {index}
+            for child in children:
+                walk(child, index, world, depth + 1, next_path)
+        elif index in shape_blocks:
+            if index in visited_shapes:
+                return
+            visited_shapes.add(index)
+            data = block.get("data", {})
+            local = _local_transform(data)
+            world = _compose_transforms(parent_world, local)
+            entry = {
+                "index": index,
+                "type": block["type"],
+            }
+            name = block_name(block)
+            if name:
+                entry["name"] = name
+            entry["parent"] = parent_node
+            if parent_node is not None and parent_node in node_names:
+                entry["parentName"] = node_names[parent_node]
+            entry["depth"] = depth
+            entry["local"] = _transform_output(local)
+            entry["world"] = _transform_output(world)
+            bounds = _shape_local_bounds(parsed, by_index, block)
+            if bounds is not None:
+                entry["bounds"] = bounds
+                world_bounds = _world_bounds(bounds, world)
+                if world_bounds is not None:
+                    entry["worldBounds"] = world_bounds
+            if data.get("shader") is not None:
+                shader = _scene_shader(parsed, by_index, int(data["shader"]))
+                entry["shader"] = shader
+                if "castShadows" in shader or "receivesShadows" in shader:
+                    entry["shadowFlags"] = {
+                        "castShadows": shader.get("castShadows"),
+                        "receivesShadows": shader.get("receivesShadows"),
+                    }
+            if data.get("skin") is not None:
+                entry["skin"] = _ref_info(parsed, int(data["skin"]))
+            if data.get("alphaProperty") is not None:
+                entry["alphaProperty"] = _ref_info(
+                    parsed, int(data["alphaProperty"])
+                )
+            if data.get("geometryData") is not None:
+                entry["geometryData"] = _ref_info(
+                    parsed, int(data["geometryData"])
+                )
+            shapes_out.append(entry)
+
+    for root in roots:
+        walk(root, None, identity, 0, frozenset())
+    for index in sorted(node_blocks):
+        if index not in visited_nodes:
+            walk(index, None, identity, 0, frozenset())
+    for index in sorted(shape_blocks):
+        if index not in visited_shapes:
+            walk(index, None, identity, 0, frozenset())
+
+    return {"roots": roots, "nodes": nodes_out, "shapes": shapes_out}
 
 
 def find_blocks(
