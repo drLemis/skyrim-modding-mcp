@@ -2,6 +2,8 @@
 
 <!-- mcp-name: io.github.drLemis/skyrim-modding-mcp -->
 
+[![Skyrim Modding MCP server](https://mcprush.com/badge/skyrim-modding-mcp/card.svg)](https://mcprush.com/to/skyrim-modding-mcp?ref=badge)
+
 An MCP server for Skyrim Special Edition mod development.
 
 The MCP server name is `skyrim-modding`. Tool names use the `skyrim_` prefix and underscores, for example `skyrim_status`. Use the exact tool names from the tool list.
