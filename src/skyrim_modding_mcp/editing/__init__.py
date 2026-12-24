@@ -92,6 +92,11 @@ from .cells import (
     create_cell,
     override_cell,
 )
+from .cell_clone import (
+    CellCloneError,
+    cell_clone,
+    clone_cell,
+)
 from .bulk import (
     BatchEditError,
     BulkEditError,
@@ -258,6 +263,7 @@ __all__ = [
     "ValidationFailedError",
     "CellCreateError",
     "CellOverrideError",
+    "CellCloneError",
     "ReferencePlaceError",
     "NpcCreateError",
     "PackageAuthoringError",
@@ -298,6 +304,8 @@ __all__ = [
     "parse_nvnm_payload",
     "cell_create",
     "cell_override",
+    "cell_clone",
+    "clone_cell",
     "create_cell",
     "override_cell",
     "create_npc",
