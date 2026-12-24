@@ -1,0 +1,822 @@
+"""Plugin creation and installation built on bethkit and the editing core."""
+
+from __future__ import annotations
+
+import os
+import struct
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+from .. import config
+from .errors import EditingError, StaleFileError
+from .paths import (
+    EDIT_LOCK,
+    file_stamp,
+    resolve_target_path,
+    sha256_bytes,
+    stamps_equal,
+)
+from .service import submit_edit
+from .store import create_backup, record_history_event, save_backup_meta, utc_now
+from .validation import PLUGIN_SUFFIXES, run_validators
+
+PLUGIN_KINDS = {"esp": ".esp", "esm": ".esm", "esl": ".esl"}
+PLUGIN_EXTENSIONS = {".esp": "esp", ".esm": "esm", ".esl": "esl"}
+TES4_FLAG_ESM = 0x00000001
+TES4_FLAG_LOCALIZED = 0x00000080
+TES4_FLAG_LIGHT = 0x00000200
+OFFICIAL_MASTERS = frozenset(
+    name.lower() for name in (*config.CANONICAL_MASTERS, "_ResourcePack.esm")
+)
+STRING_TABLE_SUFFIXES = (".strings", ".dlstrings", ".ilstrings")
+MAX_DESCRIPTION_LENGTH = 1024
+MAX_FILENAME_LENGTH = 255
+_INVALID_FILENAME_CHARS = set('<>:"/\\|?*')
+_FLAG_MASK = TES4_FLAG_ESM | TES4_FLAG_LOCALIZED | TES4_FLAG_LIGHT
+
+
+class PluginError(EditingError):
+    """Editing error with a specific plugin creation or install code."""
+
+    def __init__(self, message: str, *, code: str = "invalid_plugin", **details: Any) -> None:
+        super().__init__(message, **details)
+        self.code = code
+
+
+def _write_temp_file(target: Path, data: bytes) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=target.parent,
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        try:
+            temp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return temp_path
+
+
+def _unlink_quiet(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _validate_filename(value: Any, label: str, *, require_plugin_suffix: bool) -> str:
+    if not isinstance(value, str):
+        raise PluginError(
+            f"{label} must be a string.",
+            code="invalid_filename",
+        )
+    name = value.strip()
+    if not name:
+        raise PluginError(f"{label} is empty.", code="invalid_filename")
+    if name != value:
+        raise PluginError(
+            f"{label} has leading or trailing whitespace: {value!r}",
+            code="invalid_filename",
+        )
+    if name in (".", "..") or name.endswith((".", " ")):
+        raise PluginError(f"{label} is not a valid file name: {value!r}", code="invalid_filename")
+    if len(name) > MAX_FILENAME_LENGTH:
+        raise PluginError(
+            f"{label} is longer than {MAX_FILENAME_LENGTH} characters: {value!r}",
+            code="invalid_filename",
+        )
+    if any(ord(ch) < 32 for ch in name):
+        raise PluginError(
+            f"{label} contains control characters: {value!r}",
+            code="invalid_filename",
+        )
+    if any(ch in _INVALID_FILENAME_CHARS for ch in name):
+        raise PluginError(
+            f"{label} must be a plain file name without path separators or reserved characters: {value!r}",
+            code="invalid_filename",
+        )
+    suffix = Path(name).suffix.lower()
+    if require_plugin_suffix:
+        if suffix not in PLUGIN_SUFFIXES:
+            raise PluginError(
+                f"{label} must end with .esp, .esm, or .esl: {value!r}",
+                code="invalid_plugin_extension",
+            )
+    elif suffix and suffix not in PLUGIN_SUFFIXES:
+        raise PluginError(
+            f"{label} must end with .esp, .esm, or .esl: {value!r}",
+            code="invalid_plugin_extension",
+        )
+    return name
+
+
+def _normalize_kind(kind: Any) -> str | None:
+    if kind is None:
+        return None
+    if not isinstance(kind, str) or not kind.strip():
+        raise PluginError(
+            "Plugin kind must be esp, esm, or esl.",
+            code="invalid_plugin_kind",
+            allowed=["esp", "esm", "esl"],
+        )
+    value = kind.strip().lower().lstrip(".")
+    if value not in PLUGIN_KINDS:
+        raise PluginError(
+            f"Invalid plugin kind: {kind!r}. Allowed values: esp, esm, esl.",
+            code="invalid_plugin_kind",
+            allowed=["esp", "esm", "esl"],
+        )
+    return value
+
+
+def _resolve_output_target(
+    name: Any,
+    kind: Any,
+    output_path: str | Path | None,
+    *,
+    workspace: str | Path | None,
+) -> tuple[Path, str]:
+    clean_name = _validate_filename(name, "Plugin name", require_plugin_suffix=False)
+    explicit_kind = _normalize_kind(kind)
+    name_suffix = Path(clean_name).suffix.lower()
+    suffix_kind = PLUGIN_EXTENSIONS.get(name_suffix)
+    if explicit_kind and suffix_kind and explicit_kind != suffix_kind:
+        raise PluginError(
+            f"Plugin name {clean_name!r} does not match kind {explicit_kind!r}.",
+            code="invalid_plugin_kind",
+        )
+    kind_key = explicit_kind or suffix_kind
+
+    if output_path is None or not str(output_path).strip():
+        initial_name = clean_name
+        if not Path(initial_name).suffix:
+            initial_name += PLUGIN_KINDS[kind_key or "esp"]
+        target = resolve_target_path(initial_name, workspace=workspace)
+    else:
+        raw_output = str(output_path).strip()
+        resolved = resolve_target_path(raw_output, workspace=workspace)
+        is_directory = raw_output.endswith(("/", "\\")) or resolved.is_dir()
+        if is_directory:
+            filename = clean_name
+            if not Path(filename).suffix:
+                filename += PLUGIN_KINDS[kind_key or "esp"]
+            target = (resolved / filename).resolve()
+        else:
+            target = resolved
+
+    target_suffix = target.suffix.lower()
+    if target_suffix in PLUGIN_EXTENSIONS:
+        target_kind = PLUGIN_EXTENSIONS[target_suffix]
+        if kind_key and target_kind != kind_key:
+            raise PluginError(
+                f"Output path {target.name!r} does not match plugin kind {kind_key!r}.",
+                code="invalid_plugin_kind",
+                targetPath=str(target),
+            )
+        kind_key = kind_key or target_kind
+    elif not target_suffix:
+        kind_key = kind_key or "esp"
+        target = target.with_suffix(PLUGIN_KINDS[kind_key])
+    else:
+        raise PluginError(
+            f"Output path must end with .esp, .esm, or .esl: {target}",
+            code="invalid_plugin_extension",
+            targetPath=str(target),
+        )
+
+    final_name = _validate_filename(target.name, "Output plugin name", require_plugin_suffix=True)
+    final_kind = PLUGIN_EXTENSIONS[Path(final_name).suffix.lower()]
+    if kind_key and final_kind != kind_key:
+        raise PluginError(
+            f"Output path {final_name!r} does not match plugin kind {kind_key!r}.",
+            code="invalid_plugin_kind",
+            targetPath=str(target),
+        )
+    return target, final_kind
+
+
+def _normalize_masters(
+    masters: Any,
+    *,
+    plugin_name: str,
+) -> list[str]:
+    if masters is None:
+        raw_masters: list[Any] = ["Skyrim.esm"]
+    elif isinstance(masters, str):
+        raw_masters = [masters]
+    elif isinstance(masters, (list, tuple)):
+        raw_masters = list(masters)
+    else:
+        raise PluginError(
+            "masters must be a list of master plugin file names.",
+            code="invalid_masters",
+        )
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(raw_masters):
+        master = _validate_filename(
+            raw,
+            f"Master name at index {index}",
+            require_plugin_suffix=True,
+        )
+        key = master.lower()
+        if key == plugin_name.lower():
+            raise PluginError(
+                f"Plugin cannot list itself as a master: {master}",
+                code="invalid_masters",
+                master=master,
+            )
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(master)
+    return result
+
+
+def _validate_description(description: Any) -> str:
+    if description is None:
+        return ""
+    if not isinstance(description, str):
+        raise PluginError("Plugin description must be a string.", code="invalid_description")
+    if "\x00" in description:
+        raise PluginError(
+            "Plugin description must not contain NUL characters.",
+            code="invalid_description",
+        )
+    if len(description) > MAX_DESCRIPTION_LENGTH:
+        raise PluginError(
+            f"Plugin description is longer than {MAX_DESCRIPTION_LENGTH} characters.",
+            code="invalid_description",
+        )
+    return description
+
+
+def _resolve_flags(
+    kind: str,
+    *,
+    light: Any,
+    localized: Any,
+) -> dict[str, bool]:
+    if light is not None and not isinstance(light, bool):
+        raise PluginError("light must be true, false, or omitted.", code="invalid_plugin_flags")
+    if not isinstance(localized, bool):
+        raise PluginError("localized must be true or false.", code="invalid_plugin_flags")
+    if kind == "esl":
+        if light is False:
+            raise PluginError(
+                "Plugin kind esl requires the light flag; omit light or pass light=True.",
+                code="invalid_plugin_flags",
+            )
+        light_flag = True
+    else:
+        light_flag = bool(light) if light is not None else False
+    esm_flag = kind == "esm"
+    return {
+        "esm": esm_flag,
+        "light": light_flag,
+        "localized": localized,
+    }
+
+
+def _read_tes4_flags(data: bytes) -> int:
+    if len(data) < 24 or data[:4] != b"TES4":
+        raise PluginError("Plugin bytes do not start with a TES4 header.", code="invalid_plugin")
+    flags = struct.unpack_from("<I", data, 8)[0]
+    return int(flags)
+
+
+def _patch_tes4_flags(
+    data: bytes,
+    *,
+    esm: bool,
+    light: bool,
+    localized: bool,
+) -> bytes:
+    if len(data) < 24 or data[:4] != b"TES4":
+        raise PluginError("PluginWriter did not produce a TES4 header.", code="invalid_plugin")
+    header_size = struct.unpack_from("<I", data, 4)[0]
+    if 24 + header_size > len(data):
+        raise PluginError("TES4 header size is larger than the plugin data.", code="invalid_plugin")
+    flags = _read_tes4_flags(data)
+    flags &= ~_FLAG_MASK
+    if esm:
+        flags |= TES4_FLAG_ESM
+    if light:
+        flags |= TES4_FLAG_LIGHT
+    if localized:
+        flags |= TES4_FLAG_LOCALIZED
+    buf = bytearray(data)
+    struct.pack_into("<I", buf, 8, flags)
+    return bytes(buf)
+
+
+def _flag_names(flags: int) -> list[str]:
+    names: list[str] = []
+    if flags & TES4_FLAG_ESM:
+        names.append("ESM")
+    if flags & TES4_FLAG_LIGHT:
+        names.append("Light")
+    if flags & TES4_FLAG_LOCALIZED:
+        names.append("Localized")
+    return names
+
+
+def inspect_plugin_bytes(data: bytes, *, name: str | None = None) -> dict[str, Any]:
+    """Reopen plugin bytes with bethkit and return header and group details."""
+    import bethkit as bk
+
+    raw = bytes(data)
+    flags = _read_tes4_flags(raw)
+    try:
+        with bk.Plugin.from_bytes(raw, bk.Game.SKYRIM_SE, name=name) as plugin:
+            masters = [str(master) for master in (plugin.masters or [])]
+            description = plugin.description or ""
+            localized = bool(plugin.is_localized)
+            kind_value = getattr(plugin.kind, "name", str(plugin.kind)).upper()
+            groups = [
+                {
+                    "groupType": int(getattr(group, "group_type", 0)),
+                    "childCount": int(group.child_count),
+                }
+                for group in plugin.groups
+            ]
+            group_count = int(plugin.group_count)
+    except Exception as exc:
+        raise PluginError(
+            f"bethkit could not reopen plugin {name or '<bytes>'}: {type(exc).__name__}: {exc}",
+            code="invalid_plugin",
+        ) from exc
+    return {
+        "masters": masters,
+        "description": description,
+        "localized": localized,
+        "flags": flags,
+        "flagNames": _flag_names(flags),
+        "esm": bool(flags & TES4_FLAG_ESM),
+        "light": bool(flags & TES4_FLAG_LIGHT),
+        "pluginKind": kind_value,
+        "groups": groups,
+        "groupCount": group_count,
+    }
+
+
+def inspect_plugin(path: str | Path) -> dict[str, Any]:
+    """Reopen a plugin file with bethkit and return its header and group details."""
+    source = Path(path)
+    if not source.is_file():
+        raise PluginError(f"Plugin file not found: {source}", code="plugin_not_found")
+    return inspect_plugin_bytes(source.read_bytes(), name=source.name)
+
+
+def build_plugin_bytes(
+    *,
+    kind: str = "esp",
+    masters: list[str] | None = None,
+    description: str = "",
+    light: bool | None = None,
+    localized: bool = False,
+    name: str | None = None,
+) -> bytes:
+    """Build a minimal empty plugin with validated TES4 masters, flags, and description."""
+    import bethkit as bk
+
+    kind_key = _normalize_kind(kind)
+    if kind_key is None:
+        kind_key = "esp"
+    guess_name = name or f"Plugin{PLUGIN_KINDS[kind_key]}"
+    clean_name = _validate_filename(guess_name, "Plugin name", require_plugin_suffix=False)
+    if not Path(clean_name).suffix:
+        clean_name += PLUGIN_KINDS[kind_key]
+    suffix_kind = PLUGIN_EXTENSIONS.get(Path(clean_name).suffix.lower())
+    if suffix_kind and suffix_kind != kind_key:
+        raise PluginError(
+            f"Plugin name {clean_name!r} does not match kind {kind_key!r}.",
+            code="invalid_plugin_kind",
+        )
+    clean_masters = _normalize_masters(masters, plugin_name=clean_name)
+    clean_description = _validate_description(description)
+    flags = _resolve_flags(kind_key, light=light, localized=localized)
+
+    with bk.PluginWriter(bk.Game.SKYRIM_SE) as writer:
+        for master in clean_masters:
+            writer.add_master(master)
+        if clean_description:
+            writer.set_description(clean_description)
+        if flags["localized"]:
+            writer.set_localized(True)
+        raw = writer.write_to_bytes()
+
+    patched = _patch_tes4_flags(raw, **flags)
+    info = inspect_plugin_bytes(patched, name=clean_name)
+    if info["masters"] != clean_masters:
+        raise PluginError(
+            "Created plugin reopened with unexpected masters.",
+            code="invalid_plugin",
+            expected=clean_masters,
+            actual=info["masters"],
+        )
+    if info["description"] != clean_description:
+        raise PluginError(
+            "Created plugin reopened with an unexpected description.",
+            code="invalid_plugin",
+            expected=clean_description,
+            actual=info["description"],
+        )
+    if info["localized"] != flags["localized"] or info["light"] != flags["light"]:
+        raise PluginError(
+            "Created plugin reopened with unexpected flags.",
+            code="invalid_plugin",
+            expected=flags,
+            actual={
+                "localized": info["localized"],
+                "light": info["light"],
+                "esm": info["esm"],
+            },
+        )
+    if info["esm"] != flags["esm"]:
+        raise PluginError(
+            "Created plugin reopened with an unexpected ESM flag.",
+            code="invalid_plugin",
+            expected=flags["esm"],
+            actual=info["esm"],
+        )
+    if info["groupCount"] != 0:
+        raise PluginError(
+            "Created plugin reopened with unexpected groups.",
+            code="invalid_plugin",
+            groupCount=info["groupCount"],
+        )
+    return patched
+
+
+def create_plugin(
+    name: str,
+    *,
+    kind: str | None = None,
+    masters: list[str] | None = None,
+    description: str = "",
+    light: bool | None = None,
+    localized: bool = False,
+    output_path: str | Path | None = None,
+    overwrite: bool = False,
+    apply: bool = False,
+    home: str | Path | None = None,
+    workspace: str | Path | None = None,
+) -> dict[str, Any]:
+    """Create a plugin plan, or apply it when apply=True.
+
+    The default target is inside the editing workspace. Existing targets are
+    refused unless overwrite=True. The created plugin is reopened with bethkit
+    and validated before it is returned or written.
+    """
+    if not isinstance(overwrite, bool):
+        raise PluginError("overwrite must be true or false.", code="invalid_overwrite")
+    if not isinstance(apply, bool):
+        raise PluginError("apply must be true or false.", code="invalid_apply")
+
+    target, kind_key = _resolve_output_target(
+        name, kind, output_path, workspace=workspace
+    )
+    clean_masters = _normalize_masters(masters, plugin_name=target.name)
+    clean_description = _validate_description(description)
+    flags = _resolve_flags(kind_key, light=light, localized=localized)
+
+    existing_stamp = file_stamp(target)
+    if existing_stamp is not None and not overwrite:
+        raise PluginError(
+            f"Target plugin already exists: {target}. Pass overwrite=True to replace it; a backup is kept on apply.",
+            code="target_exists",
+            targetPath=str(target),
+            existingSha256=existing_stamp.get("sha256"),
+        )
+
+    data = build_plugin_bytes(
+        kind=kind_key,
+        masters=clean_masters,
+        description=clean_description,
+        light=flags["light"],
+        localized=flags["localized"],
+        name=target.name,
+    )
+    info = inspect_plugin_bytes(data, name=target.name)
+    result = submit_edit(
+        target,
+        draft_bytes=data,
+        operations=[
+            {
+                "op": "create_plugin",
+                "kind": kind_key,
+                "masters": clean_masters,
+                "description": clean_description,
+                "flags": flags,
+            }
+        ],
+        masters=clean_masters,
+        metadata={
+            "plugin": {
+                "kind": kind_key,
+                "masters": clean_masters,
+                "description": clean_description,
+                "flags": flags,
+                "overwrite": overwrite,
+                "existedBefore": existing_stamp is not None,
+            }
+        },
+        apply=apply,
+        home=home,
+        workspace=workspace,
+    )
+    result["kind"] = kind_key
+    result["flags"] = flags
+    result["pluginKind"] = info["pluginKind"]
+    result["description"] = clean_description
+    result["localized"] = flags["localized"]
+    result["masters"] = clean_masters
+    result["groups"] = info["groups"]
+    result["groupCount"] = info["groupCount"]
+    result["overwrite"] = overwrite
+    return result
+
+
+def _collect_string_tables(source: Path) -> tuple[Path | None, list[Path]]:
+    strings_dir = source.parent / "Strings"
+    if not strings_dir.is_dir():
+        return None, []
+    files: list[Path] = []
+    try:
+        children = sorted(strings_dir.iterdir(), key=lambda item: item.name.lower())
+    except OSError as exc:
+        raise PluginError(
+            f"Could not read sibling Strings folder {strings_dir}: {exc}",
+            code="invalid_strings",
+            stringsDir=str(strings_dir),
+        ) from exc
+    for child in children:
+        if child.is_file() and child.suffix.lower() in STRING_TABLE_SUFFIXES:
+            files.append(child)
+    return strings_dir, files
+
+
+def install_plugin(
+    plugin: str | Path,
+    *,
+    data_dir: str | Path | None = None,
+    overwrite: bool = True,
+    force: bool = False,
+    expected_target_sha256: str | None = None,
+    home: str | Path | None = None,
+    workspace: str | Path | None = None,
+    refresh_callback: Callable[[Path], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Copy a validated workspace plugin and its Strings tables into Data.
+
+    Existing destination files are backed up and replaced by default. Pass
+    overwrite=False to refuse an existing destination without changing it.
+    The optional refresh_callback is called with the installed Data path after
+    the copy succeeds and its result is returned as indexRefresh.
+    """
+    if not isinstance(overwrite, bool):
+        raise PluginError("overwrite must be true or false.", code="invalid_overwrite")
+    if not isinstance(force, bool):
+        raise PluginError("force must be true or false.", code="invalid_force")
+
+    with EDIT_LOCK:
+        source = resolve_target_path(plugin, workspace=workspace)
+        if source.suffix.lower() not in PLUGIN_SUFFIXES:
+            raise PluginError(
+                f"Refusing to install a non-plugin path: {source}. Only .esp, .esm, and .esl files are allowed.",
+                code="invalid_plugin_extension",
+                sourcePath=str(source),
+            )
+        if not source.is_file():
+            raise PluginError(
+                f"Source plugin not found: {source}",
+                code="plugin_not_found",
+                sourcePath=str(source),
+            )
+        if source.name.lower() in OFFICIAL_MASTERS:
+            raise PluginError(
+                f"Refusing to install an official master plugin: {source.name}",
+                code="official_master",
+                sourcePath=str(source),
+            )
+
+        if data_dir is None:
+            cfg = config.Config.load()
+            if not cfg.data_dir:
+                raise PluginError(
+                    "No Data folder is configured. Call skyrim_configure first.",
+                    code="not_configured",
+                )
+            data_path = Path(cfg.data_dir).expanduser()
+        else:
+            data_path = Path(data_dir).expanduser()
+        if not data_path.is_dir():
+            raise PluginError(
+                f"Configured Data folder does not exist: {data_path}",
+                code="data_dir_not_found",
+                dataDir=str(data_path),
+            )
+        data_path = data_path.resolve()
+
+        target = data_path / source.name
+        if target.name.lower() in OFFICIAL_MASTERS:
+            raise PluginError(
+                f"Refusing to modify an official master plugin: {target.name}",
+                code="official_master",
+                targetPath=str(target),
+            )
+        if source.resolve() == target.resolve():
+            raise PluginError(
+                "Source plugin is already the destination path; nothing to install.",
+                code="same_source_and_target",
+                sourcePath=str(source),
+                targetPath=str(target),
+            )
+
+        source_bytes = source.read_bytes()
+        validation = run_validators(source, target_path=target)
+        if not validation["ok"]:
+            raise PluginError(
+                f"Source plugin failed validation: {source}",
+                code="validation_failed",
+                sourcePath=str(source),
+                validation=validation,
+            )
+        info = inspect_plugin_bytes(source_bytes, name=source.name)
+        kind_key = PLUGIN_EXTENSIONS.get(source.suffix.lower())
+
+        if target.exists() and not target.is_file():
+            raise PluginError(
+                f"Destination path is not a file: {target}",
+                code="invalid_target",
+                targetPath=str(target),
+            )
+        existing_stamp = file_stamp(target) if target.exists() else None
+        if expected_target_sha256 is not None:
+            expected = str(expected_target_sha256).strip().lower()
+            if existing_stamp is None:
+                raise StaleFileError(
+                    f"Destination plugin does not exist: {target}",
+                    targetPath=str(target),
+                    expectedSha256=expected,
+                    currentStamp=None,
+                )
+            if existing_stamp.get("sha256") != expected:
+                raise StaleFileError(
+                    f"Destination plugin changed before install: {target}",
+                    targetPath=str(target),
+                    expectedSha256=expected,
+                    currentStamp=existing_stamp,
+                )
+        if existing_stamp is not None and not overwrite:
+            raise PluginError(
+                f"Destination plugin already exists: {target}. Pass overwrite=True to replace it; a backup is kept.",
+                code="target_exists",
+                targetPath=str(target),
+                existingSha256=existing_stamp.get("sha256"),
+            )
+
+        strings_dir, string_files = _collect_string_tables(source)
+        string_targets: list[tuple[Path, Path, bytes]] = []
+        string_conflicts: list[str] = []
+        strings_dest = data_path / "Strings"
+        for table in string_files:
+            destination = strings_dest / table.name
+            if destination.exists() and not destination.is_file():
+                raise PluginError(
+                    f"Destination string table is not a file: {destination}",
+                    code="invalid_target",
+                    targetPath=str(destination),
+                )
+            if destination.exists() and not overwrite:
+                string_conflicts.append(str(destination))
+            string_targets.append((table, destination, table.read_bytes()))
+        if string_conflicts:
+            raise PluginError(
+                "Destination string table already exists; pass overwrite=True to replace it: "
+                + ", ".join(string_conflicts),
+                code="target_exists",
+                targetPath=string_conflicts[0],
+                conflicts=string_conflicts,
+            )
+
+        initial_stamp = file_stamp(target) if target.exists() else None
+        backup = None
+        if initial_stamp is not None:
+            backup = create_backup(target, home=home, kind="install")
+        string_backups: list[str] = []
+        for _, destination, _ in string_targets:
+            if destination.is_file():
+                saved = create_backup(destination, home=home, kind="install-strings")
+                if saved is not None:
+                    string_backups.append(saved["backupId"])
+
+        temp_path: Path | None = None
+        try:
+            for _, destination, data in string_targets:
+                temp_path = _write_temp_file(destination, data)
+                os.replace(temp_path, destination)
+                temp_path = None
+            current_stamp = file_stamp(target) if target.exists() else None
+            if not force and not stamps_equal(initial_stamp, current_stamp):
+                raise StaleFileError(
+                    f"Destination plugin changed while installing: {target}",
+                    targetPath=str(target),
+                    expectedStamp=initial_stamp,
+                    currentStamp=current_stamp,
+                )
+            temp_path = _write_temp_file(target, source_bytes)
+            os.replace(temp_path, target)
+            temp_path = None
+        finally:
+            _unlink_quiet(temp_path)
+
+        new_stamp = file_stamp(target)
+        if backup is not None:
+            backup = save_backup_meta({**backup, "appliedStamp": new_stamp}, home=home)
+        record_history_event(
+            "plugin_installed",
+            home=home,
+            sourcePath=str(source),
+            targetPath=str(target),
+            plugin=target.name,
+            backupId=backup["backupId"] if backup else None,
+            kind=kind_key,
+            sha256=new_stamp["sha256"] if new_stamp else None,
+            strings=len(string_targets),
+        )
+
+        index_refresh: dict[str, Any] | None = None
+        if refresh_callback is not None:
+            try:
+                index_refresh = refresh_callback(target)
+            except Exception as exc:
+                index_refresh = {
+                    "refreshed": False,
+                    "running": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+
+        return {
+            "ok": True,
+            "installed": True,
+            "plugin": target.name,
+            "sourcePath": str(source),
+            "targetPath": str(target),
+            "dataDir": str(data_path),
+            "kind": kind_key,
+            "pluginKind": info["pluginKind"],
+            "flags": {
+                "esm": info["esm"],
+                "light": info["light"],
+                "localized": info["localized"],
+            },
+            "masters": info["masters"],
+            "description": info["description"],
+            "localized": info["localized"],
+            "overwroteExisting": initial_stamp is not None,
+            "backupId": backup["backupId"] if backup else None,
+            "backup": backup,
+            "strings": {
+                "sourceDir": str(strings_dir) if strings_dir else None,
+                "copied": [
+                    f"Strings/{destination.name}"
+                    for _, destination, _ in string_targets
+                ],
+                "backupIds": string_backups,
+            },
+            "targetStamp": new_stamp,
+            "validation": validation,
+            "indexRefresh": index_refresh,
+            "installedAt": utc_now(),
+            "sha256": sha256_bytes(source_bytes),
+        }
+
+
+__all__ = [
+    "MAX_DESCRIPTION_LENGTH",
+    "OFFICIAL_MASTERS",
+    "PLUGIN_EXTENSIONS",
+    "PLUGIN_KINDS",
+    "STRING_TABLE_SUFFIXES",
+    "TES4_FLAG_ESM",
+    "TES4_FLAG_LIGHT",
+    "TES4_FLAG_LOCALIZED",
+    "build_plugin_bytes",
+    "create_plugin",
+    "inspect_plugin",
+    "inspect_plugin_bytes",
+    "install_plugin",
+]

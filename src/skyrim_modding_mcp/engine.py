@@ -570,6 +570,53 @@ class Engine:
                 self._stamp = stamp
                 self._begin_index(full=False)
 
+    def refresh_index(self, *, wait_seconds: float = 10.0) -> dict[str, Any]:
+        """Trigger an incremental index reconcile and wait for it to finish."""
+        wait = max(0.0, float(wait_seconds))
+        deadline = time.monotonic() + wait
+        with self.lock:
+            if not self._is_configured():
+                return {
+                    "refreshed": False,
+                    "started": False,
+                    "running": False,
+                    "reason": "not_configured",
+                }
+            existing = self._thread
+        if existing is not None and existing.is_alive():
+            existing.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self.lock:
+            if self._thread is not None and self._thread.is_alive():
+                snapshot = self.progress.snapshot()
+                return {
+                    "refreshed": False,
+                    "started": False,
+                    "running": True,
+                    "phase": snapshot.get("phase"),
+                    "done": snapshot.get("done"),
+                    "total": snapshot.get("total"),
+                    "errors": list(snapshot.get("errors") or []),
+                    "reason": "index_busy",
+                }
+            self._last_stamp_check = 0.0
+            self._stamp = self._compute_stamp()
+            started = self._begin_index(full=False)
+            thread = self._thread
+        if deadline > time.monotonic() and thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        with self.lock:
+            running = bool(thread is not None and thread.is_alive())
+            snapshot = self.progress.snapshot()
+        return {
+            "refreshed": True,
+            "started": bool(started),
+            "running": running,
+            "phase": snapshot.get("phase"),
+            "done": snapshot.get("done"),
+            "total": snapshot.get("total"),
+            "errors": list(snapshot.get("errors") or []),
+        }
+
     def shutdown(self) -> None:
         with self.lock:
             self._close_handles()
