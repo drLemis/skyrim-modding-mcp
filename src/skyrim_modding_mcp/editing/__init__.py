@@ -85,9 +85,12 @@ from .containers_leveled import (
 )
 from .cells import (
     CellCreateError,
+    CellOverrideError,
     build_cell_subrecords,
     cell_create,
+    cell_override,
     create_cell,
+    override_cell,
 )
 from .bulk import (
     BatchEditError,
@@ -232,6 +235,7 @@ __all__ = [
     "RawRecord",
     "ValidationFailedError",
     "CellCreateError",
+    "CellOverrideError",
     "ReferencePlaceError",
     "NpcCreateError",
     "PackageAuthoringError",
@@ -271,7 +275,9 @@ __all__ = [
     "parse_nvnm",
     "parse_nvnm_payload",
     "cell_create",
+    "cell_override",
     "create_cell",
+    "override_cell",
     "create_npc",
     "create_dialogue",
     "dialogue_create",

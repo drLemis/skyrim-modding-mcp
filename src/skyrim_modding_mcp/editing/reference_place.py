@@ -561,11 +561,14 @@ def _resolve_reference(
                 value=value,
                 plugin=target_name,
             )
+        record_origin, record_object_id = _records._record_origin(
+            local_record.form_id, base_plugin.masters, target_name
+        )
         result = {
             "value": value,
             "source": "plugin",
-            "origin": target_name,
-            "objectId": local_record.form_id & 0xFFFFFF,
+            "origin": record_origin,
+            "objectId": record_object_id,
             "rawFormId": local_record.form_id,
             "signature": _record_signature(local_record),
             "editorId": _records._record_editor_id(local_record),

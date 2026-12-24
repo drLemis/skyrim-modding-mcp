@@ -13,8 +13,14 @@ from . import new_records as _new_records
 from . import records as _records
 from .errors import EditingError
 from .paths import EDIT_LOCK, resolve_target_path
-from .plugins import OFFICIAL_MASTERS, PLUGIN_SUFFIXES
-from .service import apply_plan, load_pending_plan, update_plan
+from .plugins import OFFICIAL_MASTERS, PLUGIN_SUFFIXES, PluginError
+from .service import (
+    append_plan_step,
+    apply_plan,
+    load_pending_plan,
+    submit_edit,
+    update_plan,
+)
 from .store import load_plan, read_draft
 
 CELL_SIGNATURE = "CELL"
@@ -83,6 +89,26 @@ class CellCreateError(EditingError):
 
 def _error(message: str, code: str = "invalid_cell_create", **details: Any) -> CellCreateError:
     return CellCreateError(message, code=code, **details)
+
+
+class CellOverrideError(EditingError):
+    """Structured error for exterior CELL override operations."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "invalid_cell_override",
+        **details: Any,
+    ) -> None:
+        super().__init__(message, **details)
+        self.code = code
+
+
+def _override_error(
+    message: str, code: str = "invalid_cell_override", **details: Any
+) -> CellOverrideError:
+    return CellOverrideError(message, code=code, **details)
 
 
 def _canon(key: Any) -> str:
@@ -1442,6 +1468,1052 @@ def _verify_cell_draft(
         "fieldsVerified": True,
         "placementVerified": True,
     }
+
+
+def _cell_record_details(
+    record: _records.RawRecord,
+) -> tuple[int, dict[str, Any] | None]:
+    flags = 0
+    grid: dict[str, Any] | None = None
+    for signature, payload in _records._record_subrecords(record):
+        if signature == b"DATA" and len(payload) >= 2:
+            flags = struct.unpack_from("<H", payload, 0)[0]
+        elif signature == b"XCLC" and len(payload) >= 8:
+            x_value, y_value = struct.unpack_from("<ii", payload, 0)
+            land_flags = payload[8] if len(payload) >= 9 else 0
+            grid = {
+                "x": int(x_value),
+                "y": int(y_value),
+                "flags": int(land_flags),
+                "hex": payload.hex(),
+            }
+    return flags, grid
+
+
+def _empty_cell_children_group(label: bytes) -> _records.RawGroup:
+    return _records.RawGroup(
+        label=label,
+        group_type=CELL_CHILDREN_GROUP_TYPE,
+        rest=GROUP_REST,
+        children=[
+            _records.RawGroup(
+                label=label,
+                group_type=PERSISTENT_CHILDREN_GROUP_TYPE,
+                rest=GROUP_REST,
+                children=[],
+            ),
+            _records.RawGroup(
+                label=label,
+                group_type=TEMPORARY_CHILDREN_GROUP_TYPE,
+                rest=GROUP_REST,
+                children=[],
+            ),
+        ],
+    )
+
+
+def _sibling_children_group(
+    children: list[_records.RawRecord | _records.RawGroup], label: bytes
+) -> _records.RawGroup | None:
+    return next(
+        (
+            child
+            for child in children
+            if isinstance(child, _records.RawGroup)
+            and child.group_type == CELL_CHILDREN_GROUP_TYPE
+            and child.label == label
+        ),
+        None,
+    )
+
+
+def _find_group_global(
+    children: list[_records.RawRecord | _records.RawGroup],
+    *,
+    label: bytes,
+    group_type: int,
+) -> _records.RawGroup | None:
+    for child in children:
+        if isinstance(child, _records.RawGroup):
+            if child.label == label and child.group_type == group_type:
+                return child
+            found = _find_group_global(
+                child.children, label=label, group_type=group_type
+            )
+            if found is not None:
+                return found
+    return None
+
+
+def _detach_group(
+    children: list[_records.RawRecord | _records.RawGroup],
+    target: _records.RawGroup,
+) -> bool:
+    for index, child in enumerate(children):
+        if child is target:
+            del children[index]
+            return True
+        if isinstance(child, _records.RawGroup) and _detach_group(
+            child.children, target
+        ):
+            return True
+    return False
+
+
+def _children_group_counts(group: _records.RawGroup) -> tuple[int, int]:
+    persistent = 0
+    temporary = 0
+    for child in group.children:
+        if not isinstance(child, _records.RawGroup):
+            continue
+        if child.group_type == PERSISTENT_CHILDREN_GROUP_TYPE:
+            persistent += _records._count_records(child.children)
+        elif child.group_type == TEMPORARY_CHILDREN_GROUP_TYPE:
+            temporary += _records._count_records(child.children)
+    return persistent, temporary
+
+
+def _source_cell_form_id(
+    form_id: str | int,
+    *,
+    source_plugin: _records.ParsedPlugin,
+    source_name: str,
+) -> int:
+    if isinstance(form_id, bool) or form_id is None:
+        raise _override_error(
+            "form_id must be a FormID string, integer, or CELL EditorID.",
+            "invalid_form_id",
+        )
+    text: str | None = None
+    parsed: int | None = None
+    if isinstance(form_id, int):
+        parsed = form_id & 0xFFFFFFFF
+    elif isinstance(form_id, str):
+        text = form_id.strip()
+        if not text:
+            raise _override_error("form_id is empty.", "invalid_form_id")
+        numeric_text = text
+        if not text.lower().startswith("formid:") and ":" in text:
+            left, right = text.split(":", 1)
+            if left.strip() and left.strip().casefold() != source_name.casefold():
+                raise _override_error(
+                    f"form_id plugin prefix {left.strip()!r} does not match source plugin {source_name}.",
+                    "invalid_form_id",
+                    field="form_id",
+                    value=form_id,
+                )
+            numeric_text = right.strip()
+        elif text.lower().startswith("formid:"):
+            numeric_text = text.split(":", 1)[1].strip()
+        parsed = parse_form_id(numeric_text)
+    else:
+        raise _override_error(
+            "form_id must be a FormID string, integer, or CELL EditorID.",
+            "invalid_form_id",
+        )
+    if parsed is not None:
+        return int(parsed) & 0xFFFFFFFF
+    assert text is not None
+    wanted = text.casefold()
+    matches = [
+        record
+        for record in _records._iter_records(source_plugin.children)
+        if record.signature == CELL_SIGNATURE_BYTES
+        and (_records._record_editor_id(record) or "").casefold() == wanted
+    ]
+    if len(matches) == 1:
+        return matches[0].form_id
+    if len(matches) > 1:
+        raise _override_error(
+            f"CELL EditorID {text!r} is ambiguous in {source_name}.",
+            "ambiguous_record",
+            signature=CELL_SIGNATURE,
+            editorId=text,
+        )
+    raise _override_error(
+        f"CELL record {form_id!r} was not found in {source_name}.",
+        "record_not_found",
+        signature=CELL_SIGNATURE,
+        plugin=source_name,
+        formId=form_id,
+    )
+
+
+def _find_source_cell(
+    source_plugin: _records.ParsedPlugin,
+    raw_form_id: int,
+    *,
+    source_name: str,
+) -> tuple[_records.RawRecord, list[_records.RawGroup], list[Any], int]:
+    try:
+        return _records._find_source_record(
+            source_plugin,
+            raw_form_id=raw_form_id,
+            signature=CELL_SIGNATURE_BYTES,
+            plugin_name=source_name,
+        )
+    except PluginError as exc:
+        if exc.code != "record_not_found" or raw_form_id > 0xFFFFFF:
+            raise
+        matches = [
+            record
+            for record in _records._iter_records(source_plugin.children)
+            if record.signature == CELL_SIGNATURE_BYTES
+            and (record.form_id & 0xFFFFFF) == raw_form_id
+        ]
+        if len(matches) == 1:
+            return _records._find_source_record(
+                source_plugin,
+                raw_form_id=matches[0].form_id,
+                signature=CELL_SIGNATURE_BYTES,
+                plugin_name=source_name,
+            )
+        raise
+
+
+def _verify_cell_override_draft(
+    draft: bytes,
+    *,
+    target_name: str,
+    raw_form_id: int,
+    source_record: _records.RawRecord,
+    world_label: bytes,
+    block_label: bytes,
+    subblock_label: bytes,
+    expected_children_records: int | None,
+) -> dict[str, Any]:
+    try:
+        parsed = _records.parse_plugin_bytes(draft, name=target_name)
+    except EditingError as exc:
+        raise _override_error(
+            f"Staged cell override draft could not be reopened: {exc.message}",
+            "draft_verification_failed",
+            plugin=target_name,
+        ) from exc
+    found = _find_record_with_path(parsed, raw_form_id)
+    if found is None:
+        raise _override_error(
+            "Staged draft is missing the overridden CELL record.",
+            "draft_verification_failed",
+            signature=CELL_SIGNATURE,
+            formId=hex32(raw_form_id),
+        )
+    record, ancestors, parent_children, record_index = found
+    expected_path = [
+        (TOP_GROUP_TYPE, WORLDSPACE_SIGNATURE.encode("ascii")),
+        (1, world_label),
+        (EXTERIOR_BLOCK_GROUP_TYPE, block_label),
+        (EXTERIOR_SUBBLOCK_GROUP_TYPE, subblock_label),
+    ]
+    actual_path = [(group.group_type, group.label) for group in ancestors]
+    if actual_path != expected_path:
+        raise _override_error(
+            "Overridden CELL record is not in the expected WRLD children, block, and sub-block group path.",
+            "draft_verification_failed",
+            formId=hex32(raw_form_id),
+            expectedGroups=[
+                {"groupType": group_type, "labelHex": label.hex()}
+                for group_type, label in expected_path
+            ],
+            actualGroups=[
+                {"groupType": group_type, "labelHex": label.hex()}
+                for group_type, label in actual_path
+            ],
+        )
+    if (
+        record.signature != source_record.signature
+        or record.flags != source_record.flags
+        or record.header_tail != source_record.header_tail
+        or record.data != source_record.data
+    ):
+        raise _override_error(
+            "Overridden CELL record bytes do not match the source CELL record.",
+            "draft_verification_failed",
+            formId=hex32(raw_form_id),
+        )
+    label = _label_bytes_for_form_id(raw_form_id)
+    children_group = _sibling_children_group(parent_children, label)
+    if children_group is None:
+        raise _override_error(
+            "Overridden CELL record is missing its type 6 cell children group.",
+            "draft_verification_failed",
+            formId=hex32(raw_form_id),
+            labelHex=label.hex(),
+        )
+    children_count = _records._count_records(children_group.children)
+    if (
+        expected_children_records is not None
+        and children_count != expected_children_records
+    ):
+        raise _override_error(
+            "Existing local cell children groups changed during the CELL override.",
+            "draft_verification_failed",
+            formId=hex32(raw_form_id),
+            expectedChildrenRecords=expected_children_records,
+            actualChildrenRecords=children_count,
+        )
+    # Type 6 groups normally follow their CELL record; ensure the sibling exists
+    # after the record so reopen helpers find the expected layout.
+    children_index = next(
+        (
+            index
+            for index, child in enumerate(parent_children)
+            if child is children_group
+        ),
+        -1,
+    )
+    if children_index < record_index:
+        raise _override_error(
+            "Type 6 cell children group is ordered before its CELL record.",
+            "draft_verification_failed",
+            formId=hex32(raw_form_id),
+        )
+    persistent_count, temporary_count = _children_group_counts(children_group)
+    try:
+        import bethkit as bk
+
+        with bk.Plugin.from_bytes(draft, bk.Game.SKYRIM_SE, name=target_name) as plugin:
+            reopened = plugin.find_record(raw_form_id)
+            if reopened is None or bytes(reopened.signature) != CELL_SIGNATURE_BYTES:
+                raise _override_error(
+                    "bethkit could not reopen the overridden CELL record.",
+                    "draft_verification_failed",
+                    formId=hex32(raw_form_id),
+                )
+    except EditingError:
+        raise
+    except Exception as exc:
+        raise _override_error(
+            f"bethkit could not reopen the staged cell override draft: {type(exc).__name__}: {exc}",
+            "draft_verification_failed",
+            plugin=target_name,
+        ) from exc
+    return {
+        "reopenedWith": "bethkit",
+        "cellOverrideVerified": True,
+        "recordDataPreserved": True,
+        "groupHierarchyVerified": True,
+        "childrenGroupVerified": True,
+        "childrenGroupPreservedCount": children_count,
+        "persistentReferenceCount": persistent_count,
+        "temporaryReferenceCount": temporary_count,
+    }
+
+
+def override_cell(
+    source: str | Path,
+    form_id: str | int | None = None,
+    target: str | Path | None = None,
+    *,
+    cell: str | int | None = None,
+    replace: bool = False,
+    apply: bool = False,
+    force: bool = False,
+    allow_official_master: bool = False,
+    plan_id: str | None = None,
+    home: str | Path | None = None,
+    workspace: str | Path | None = None,
+) -> dict[str, Any]:
+    """Override an existing exterior CELL record in a target plugin.
+
+    The source CELL record is copied from a master or active plugin into the
+    target plugin with its original origin and 24-bit object ID. Its fields,
+    flags, XCLC grid data, and record header bytes are preserved. Required
+    masters for the CELL origin and worldspace group are added automatically.
+
+    The override is placed in the exterior hierarchy: the top-level WRLD group,
+    the type 1 worldspace children group labeled by the worldspace FormID, the
+    type 4 exterior block group, and the type 5 exterior sub-block group.
+    Existing target children groups are preserved; source master child
+    references are not copied. Missing type 6 children groups are created with
+    empty type 8 persistent and type 9 temporary groups.
+
+    If the target already overrides the cell, replace=False refuses with
+    record_exists. replace=True replaces the CELL record in place while keeping
+    existing local cell children groups and references.
+    """
+    if form_id is None:
+        form_id = cell
+    if form_id is None:
+        raise _override_error(
+            "form_id or cell is required to identify the source exterior CELL.",
+            "invalid_form_id",
+        )
+    if target is None:
+        raise _override_error("target plugin path is required.", "plugin_not_found")
+    replace_flag = _records._check_bool(replace, "replace")
+    apply_flag = _records._check_bool(apply, "apply")
+    force_flag = _records._check_bool(force, "force")
+    allow_official = _records._check_bool(
+        allow_official_master, "allow_official_master"
+    )
+
+    with EDIT_LOCK:
+        target_path = resolve_target_path(target, workspace=workspace)
+        if (
+            target_path.name.lower() in OFFICIAL_MASTERS
+            and not allow_official
+        ):
+            raise _override_error(
+                f"Refusing to edit an official master plugin: {target_path.name}. "
+                "Pass allow_official_master=True only when you intentionally want this edit.",
+                "official_master",
+                targetPath=str(target_path),
+            )
+        if target_path.suffix.lower() not in PLUGIN_SUFFIXES:
+            raise _override_error(
+                f"Target must be an .esp, .esm, or .esl plugin: {target_path}",
+                "invalid_plugin_extension",
+                targetPath=str(target_path),
+            )
+        if not target_path.is_file():
+            raise _override_error(
+                f"Target plugin not found: {target_path}",
+                "plugin_not_found",
+                targetPath=str(target_path),
+            )
+        target_name = target_path.name
+        existing_plan: dict[str, Any] | None = None
+        if plan_id is not None:
+            existing_plan = load_pending_plan(
+                plan_id, target_path=target_path, home=home, workspace=workspace
+            )
+            target_bytes = read_draft(existing_plan)
+        else:
+            target_bytes = target_path.read_bytes()
+        if not target_bytes:
+            raise _override_error(
+                f"Target plugin is empty: {target_path}",
+                "invalid_plugin",
+                targetPath=str(target_path),
+            )
+        source_path = _records._resolve_source_plugin(source, workspace=workspace)
+        source_bytes = source_path.read_bytes()
+        try:
+            source_plugin = _records.parse_plugin_bytes(
+                source_bytes, name=source_path.name
+            )
+        except EditingError as exc:
+            raise _override_error(
+                f"Source plugin could not be parsed: {source_path.name}",
+                "invalid_plugin",
+                sourcePath=str(source_path),
+                detail=getattr(exc, "message", str(exc)),
+            ) from exc
+        try:
+            target_plugin = _records.parse_plugin_bytes(
+                target_bytes, name=target_name
+            )
+        except EditingError as exc:
+            raise _override_error(
+                f"Target plugin could not be parsed: {target_name}",
+                "invalid_plugin",
+                targetPath=str(target_path),
+                detail=getattr(exc, "message", str(exc)),
+            ) from exc
+
+        source_raw_request = _source_cell_form_id(
+            form_id, source_plugin=source_plugin, source_name=source_path.name
+        )
+        source_record, source_ancestors, _source_parent, _source_index = (
+            _find_source_cell(
+                source_plugin,
+                source_raw_request,
+                source_name=source_path.name,
+            )
+        )
+        source_flags, source_grid = _cell_record_details(source_record)
+        if source_flags & INTERIOR_FLAG:
+            raise _override_error(
+                "CELL override requires an exterior CELL record, not an interior cell.",
+                "cell_not_exterior",
+                signature=CELL_SIGNATURE,
+                formId=hex32(source_record.form_id),
+                flags=source_flags,
+            )
+        if source_grid is None:
+            raise _override_error(
+                "Exterior CELL record is missing XCLC grid data.",
+                "missing_cell_grid",
+                signature=CELL_SIGNATURE,
+                formId=hex32(source_record.form_id),
+            )
+        if (
+            len(source_ancestors) < 4
+            or [(group.group_type) for group in source_ancestors[-4:]]
+            != [
+                TOP_GROUP_TYPE,
+                1,
+                EXTERIOR_BLOCK_GROUP_TYPE,
+                EXTERIOR_SUBBLOCK_GROUP_TYPE,
+            ]
+            or source_ancestors[-4].label
+            != WORLDSPACE_SIGNATURE.encode("ascii")
+        ):
+            raise _override_error(
+                "Source exterior CELL record is not under a WRLD children, block, and sub-block group path.",
+                "invalid_cell_group_path",
+                signature=CELL_SIGNATURE,
+                formId=hex32(source_record.form_id),
+            )
+        source_world_label = bytes(source_ancestors[-3].label)
+        grid_x = int(source_grid["x"])
+        grid_y = int(source_grid["y"])
+        block_x, block_y = grid_x // 32, grid_y // 32
+        sub_x, sub_y = grid_x // 8, grid_y // 8
+        block_label = struct.pack("<HH", block_y & 0xFFFF, block_x & 0xFFFF)
+        subblock_label = struct.pack("<HH", sub_y & 0xFFFF, sub_x & 0xFFFF)
+
+        origin_name, object_id = _records._record_origin(
+            source_record.form_id, source_plugin.masters, source_path.name
+        )
+        origin_key = origin_name.lower()
+        target_masters_before = list(target_plugin.masters)
+        final_masters = list(target_masters_before)
+
+        def ensure_master(name: str) -> None:
+            if name.lower() == target_name.lower():
+                return
+            if _records._master_index(final_masters, name) is None:
+                final_masters.append(name)
+
+        ensure_master(origin_name)
+        world_origin = _records._label_origin(
+            source_world_label,
+            1,
+            source_plugin.masters,
+            source_path.name,
+        )
+        if world_origin is None:
+            raise PluginError(
+                "Worldspace children group label FormID does not match the source master list.",
+                code="incompatible_masters",
+                groupLabel=source_world_label.hex(),
+                source=source_path.name,
+                sourceMasters=list(source_plugin.masters),
+            )
+        ensure_master(world_origin)
+
+        # Check payload references to source slots that would move.
+        source_high = (source_record.form_id >> 24) & 0xFF
+        slots_to_check = set(range(len(source_plugin.masters) + 1))
+        if source_high > len(source_plugin.masters):
+            slots_to_check.add(source_high)
+        source_schema = _records._schema_formids_for_records(
+            source_bytes,
+            name=source_path.name,
+            wanted={(source_record.signature, source_record.form_id)},
+        ).get((source_record.signature, source_record.form_id))
+        for slot in sorted(slots_to_check):
+            if slot < len(source_plugin.masters):
+                slot_origin = source_plugin.masters[slot]
+            else:
+                slot_origin = source_path.name
+            if slot_origin.lower() == target_name.lower():
+                new_slot: int | None = len(final_masters)
+            else:
+                new_slot = _records._master_index(final_masters, slot_origin)
+            if new_slot == slot:
+                continue
+            if _records._record_may_reference_slot(
+                source_record, slot, schema_formids=source_schema
+            ):
+                raise _override_error(
+                    "Source CELL record may contain a FormID reference to a master "
+                    "slot that changes in the target plugin. The rewrite cannot remap "
+                    "payload FormIDs safely.",
+                    "incompatible_masters",
+                    reason="source_reference_slot_changes",
+                    source=source_path.name,
+                    target=target_name,
+                    sourceSlot=slot,
+                    slotOrigin=slot_origin,
+                    targetSlot=new_slot,
+                    signature=CELL_SIGNATURE,
+                    formId=hex32(source_record.form_id),
+                    sourceMasters=list(source_plugin.masters),
+                    targetMasters=list(final_masters),
+                )
+
+        final_world_label = _records._remap_group_label(
+            source_world_label,
+            1,
+            source_masters=list(source_plugin.masters),
+            source_name=source_path.name,
+            final_masters=final_masters,
+            target_name=target_name,
+        )
+        origin_slot = _records._resolve_origin_slot(
+            origin_name, final_masters, target_name
+        )
+        final_raw_form_id = ((origin_slot & 0xFF) << 24) | object_id
+        final_label = _label_bytes_for_form_id(final_raw_form_id)
+        added_masters = final_masters[len(target_masters_before) :]
+
+        existing = _records._find_target_record(
+            target_plugin,
+            origin_key=origin_key,
+            object_id=object_id,
+            signature=CELL_SIGNATURE_BYTES,
+            plugin_name=target_name,
+        )
+        if existing is not None and not replace_flag:
+            existing_record, _parent, _index = existing
+            raise PluginError(
+                f"Target plugin already contains CELL {origin_name} object "
+                f"0x{object_id:06X}. Pass replace=True to replace it.",
+                code="record_exists",
+                targetPath=str(target_path),
+                signature=CELL_SIGNATURE,
+                origin=origin_name,
+                objectId=hex24(object_id),
+                existingFormId=hex32(existing_record.form_id),
+            )
+
+        remapped_self: list[dict[str, Any]] = []
+        if added_masters:
+            remapped_self = _records._remap_existing_self_slot(
+                target_plugin,
+                old_self=len(target_masters_before),
+                new_self=len(final_masters),
+                target_name=target_name,
+                target_bytes=target_bytes,
+            )
+            _records._set_masters(target_plugin, final_masters)
+
+        counts_before = _records._count_records(target_plugin.children)
+        top = _records._find_or_create_group(
+            target_plugin.children,
+            label=WORLDSPACE_SIGNATURE.encode("ascii"),
+            group_type=TOP_GROUP_TYPE,
+            rest=GROUP_REST,
+        )
+        world_children = _records._find_or_create_group(
+            top.children,
+            label=final_world_label,
+            group_type=1,
+            rest=GROUP_REST,
+        )
+        block_group = _records._find_or_create_group(
+            world_children.children,
+            label=block_label,
+            group_type=EXTERIOR_BLOCK_GROUP_TYPE,
+            rest=GROUP_REST,
+        )
+        subblock_group = _records._find_or_create_group(
+            block_group.children,
+            label=subblock_label,
+            group_type=EXTERIOR_SUBBLOCK_GROUP_TYPE,
+            rest=GROUP_REST,
+        )
+
+        new_record = source_record.copy_with_form_id(final_raw_form_id)
+        replaced = False
+        children_preserved = False
+        children_created = False
+        expected_children_records: int | None = 0
+        if existing is not None:
+            replaced = True
+            existing_record, existing_parent, existing_index = existing
+            old_children = _sibling_children_group(
+                existing_parent, _label_bytes_for_form_id(existing_record.form_id)
+            )
+            if old_children is None and existing_record.form_id != final_raw_form_id:
+                old_children = _sibling_children_group(existing_parent, final_label)
+            if existing_parent is subblock_group.children:
+                if existing_index < len(existing_parent) and existing_parent[existing_index] is existing_record:
+                    existing_parent[existing_index] = new_record
+                else:
+                    existing_parent[existing_parent.index(existing_record)] = new_record
+                if old_children is not None:
+                    if old_children not in existing_parent:
+                        existing_parent.append(old_children)
+                    current_index = existing_parent.index(old_children)
+                    record_index = existing_parent.index(new_record)
+                    if current_index != record_index + 1:
+                        existing_parent.pop(current_index)
+                        record_index = existing_parent.index(new_record)
+                        existing_parent.insert(record_index + 1, old_children)
+                    children_preserved = True
+                    expected_children_records = _records._count_records(
+                        old_children.children
+                    )
+                else:
+                    children = _empty_cell_children_group(final_label)
+                    record_index = existing_parent.index(new_record)
+                    existing_parent.insert(record_index + 1, children)
+                    children_created = True
+                    expected_children_records = 0
+            else:
+                _detach_record = False
+                for index, child in enumerate(existing_parent):
+                    if child is existing_record:
+                        del existing_parent[index]
+                        _detach_record = True
+                        break
+                if not _detach_record:
+                    existing_parent.remove(existing_record)
+                if old_children is not None:
+                    _detach_group(target_plugin.children, old_children)
+                subblock_group.children.append(new_record)
+                if old_children is not None:
+                    subblock_group.children.append(old_children)
+                    children_preserved = True
+                    expected_children_records = _records._count_records(
+                        old_children.children
+                    )
+                else:
+                    subblock_group.children.append(
+                        _empty_cell_children_group(final_label)
+                    )
+                    children_created = True
+                    expected_children_records = 0
+        else:
+            sibling_group = _sibling_children_group(
+                subblock_group.children, final_label
+            )
+            if sibling_group is not None:
+                insert_at = subblock_group.children.index(sibling_group)
+                subblock_group.children.insert(insert_at, new_record)
+                children_preserved = True
+                expected_children_records = _records._count_records(
+                    sibling_group.children
+                )
+            else:
+                orphan_group = _find_group_global(
+                    target_plugin.children,
+                    label=final_label,
+                    group_type=CELL_CHILDREN_GROUP_TYPE,
+                )
+                subblock_group.children.append(new_record)
+                if orphan_group is not None:
+                    _detach_group(target_plugin.children, orphan_group)
+                    subblock_group.children.append(orphan_group)
+                    children_preserved = True
+                    expected_children_records = _records._count_records(
+                        orphan_group.children
+                    )
+                else:
+                    subblock_group.children.append(
+                        _empty_cell_children_group(final_label)
+                    )
+                    children_created = True
+                    expected_children_records = 0
+
+        _records._set_num_records(target_plugin)
+        draft = target_plugin.to_bytes()
+        after_count = _records._count_records(target_plugin.children)
+        _records._verify_override_draft(
+            draft,
+            target_name=target_name,
+            final_masters=final_masters,
+            expected_signature=CELL_SIGNATURE_BYTES,
+            expected_raw_form_id=final_raw_form_id,
+            before_plugin=_records.parse_plugin_bytes(
+                target_bytes, name=target_name
+            ),
+            after_count=after_count,
+        )
+        verification = _verify_cell_override_draft(
+            draft,
+            target_name=target_name,
+            raw_form_id=final_raw_form_id,
+            source_record=source_record,
+            world_label=final_world_label,
+            block_label=block_label,
+            subblock_label=subblock_label,
+            expected_children_records=expected_children_records,
+        )
+
+        world_source_raw = int.from_bytes(source_world_label, "little")
+        world_editor_id: str | None = None
+        for candidate in _records._iter_records(source_plugin.children):
+            if (
+                candidate.signature == WORLDSPACE_SIGNATURE.encode("ascii")
+                and candidate.form_id == world_source_raw
+            ):
+                world_editor_id = _records._record_editor_id(candidate)
+                break
+        world_final_raw = int.from_bytes(final_world_label, "little")
+        worldspace_info = {
+            "formId": hex32(world_final_raw),
+            "rawFormId": world_final_raw,
+            "objectId": hex24(world_final_raw & 0xFFFFFF),
+            "origin": world_origin,
+            "sourceFormId": hex32(world_source_raw),
+            "editorId": world_editor_id,
+        }
+        editor_id = _records._record_editor_id(source_record)
+        cell_children_group = next(
+            (
+                child
+                for child in subblock_group.children
+                if isinstance(child, _records.RawGroup)
+                and child.group_type == CELL_CHILDREN_GROUP_TYPE
+                and child.label == final_label
+            ),
+            None,
+        )
+        assert cell_children_group is not None
+        persistent_count, temporary_count = _children_group_counts(
+            cell_children_group
+        )
+        group_structure = {
+            "recordGroup": {"label": "WRLD", "type": TOP_GROUP_TYPE},
+            "worldspaceChildren": _group_info(
+                1,
+                final_world_label,
+                extra={
+                    "labelFormId": hex32(world_final_raw),
+                    "worldspaceRawFormId": world_final_raw,
+                },
+            ),
+            "exteriorBlock": _group_info(
+                EXTERIOR_BLOCK_GROUP_TYPE,
+                block_label,
+                extra={"coordinates": {"x": block_x, "y": block_y}},
+            ),
+            "exteriorSubblock": _group_info(
+                EXTERIOR_SUBBLOCK_GROUP_TYPE,
+                subblock_label,
+                extra={"coordinates": {"x": sub_x, "y": sub_y}},
+            ),
+            "cellChildren": _group_info(
+                CELL_CHILDREN_GROUP_TYPE,
+                final_label,
+                extra={
+                    "preserved": children_preserved,
+                    "created": children_created,
+                    "recordCount": _records._count_records(
+                        cell_children_group.children
+                    ),
+                },
+            ),
+            "persistentChildren": _group_info(
+                PERSISTENT_CHILDREN_GROUP_TYPE,
+                final_label,
+                extra={"recordCount": persistent_count},
+            ),
+            "temporaryChildren": _group_info(
+                TEMPORARY_CHILDREN_GROUP_TYPE,
+                final_label,
+                extra={"recordCount": temporary_count},
+            ),
+        }
+        group_structure["childrenGroup"] = group_structure["cellChildren"]
+        record_info = {
+            "signature": CELL_SIGNATURE,
+            "sourceFormId": hex32(source_record.form_id),
+            "formId": hex32(final_raw_form_id),
+            "rawFormId": final_raw_form_id,
+            "origin": origin_name,
+            "objectId": hex24(object_id),
+            "editorId": editor_id,
+            "flags": source_flags,
+            "grid": dict(source_grid),
+            "compressed": source_record.compressed,
+        }
+        report = {
+            "action": "cell_override",
+            "mode": "override",
+            "targetPath": str(target_path),
+            "sourcePath": str(source_path),
+            "plugin": target_name,
+            "signature": CELL_SIGNATURE,
+            "formId": hex32(final_raw_form_id),
+            "rawFormId": final_raw_form_id,
+            "sourceFormId": hex32(source_record.form_id),
+            "sourceRawFormId": source_record.form_id,
+            "origin": origin_name,
+            "objectId": hex24(object_id),
+            "editorId": editor_id,
+            "interior": False,
+            "flags": source_flags,
+            "grid": dict(source_grid),
+            "worldspace": worldspace_info,
+            "replaced": replaced,
+            "replace": replace_flag,
+            "record": record_info,
+            "groupStructure": group_structure,
+            "childrenGroup": group_structure["cellChildren"],
+            "childrenGroupPreserved": children_preserved,
+            "childrenGroupCreated": children_created,
+            "verification": verification,
+            "sourceMasters": list(source_plugin.masters),
+            "mastersBefore": target_masters_before,
+            "mastersAfter": final_masters,
+            "addedMasters": list(added_masters),
+            "remappedSelfRecords": remapped_self,
+            "recordCountBefore": counts_before,
+            "recordCountAfter": after_count,
+            "backupId": None,
+            "status": "pending",
+            "planId": None,
+        }
+        operation = {
+            "op": "cell_override",
+            "signature": CELL_SIGNATURE,
+            "sourceFormId": hex32(source_record.form_id),
+            "formId": hex32(final_raw_form_id),
+            "origin": origin_name,
+            "objectId": hex24(object_id),
+            "replace": replaced,
+            "addedMasters": list(added_masters),
+            "groupPath": [
+                "WRLD",
+                hex32(world_final_raw),
+                block_label.hex(),
+                subblock_label.hex(),
+            ],
+        }
+        plugin_metadata = {
+            "operation": "cell_override",
+            "sourcePath": str(source_path),
+            "sourceMasters": list(source_plugin.masters),
+            "mastersBefore": target_masters_before,
+            "mastersAfter": final_masters,
+            "addedMasters": list(added_masters),
+            "record": record_info,
+            "replaced": replaced,
+            "remappedSelfRecords": remapped_self,
+            "cellOverride": report,
+        }
+
+        if existing_plan is not None:
+            import copy
+
+            allocations = copy.deepcopy(
+                list(existing_plan.get("formIdAllocations") or [])
+            )
+            symbolic_refs = copy.deepcopy(
+                list(existing_plan.get("symbolicReferences") or [])
+            )
+            combined_operations = copy.deepcopy(
+                list(existing_plan.get("operations") or [])
+            )
+            if added_masters:
+                _new_records._remap_plan_entries(
+                    allocations,
+                    symbolic_refs,
+                    combined_operations,
+                    len(target_masters_before),
+                    len(final_masters),
+                )
+            combined_operations.append(operation)
+            metadata = dict(existing_plan.get("metadata") or {})
+            metadata["plugin"] = plugin_metadata
+            metadata["cellOverride"] = report
+            result = append_plan_step(
+                plan_id,
+                target_path=target_path,
+                draft_bytes=draft,
+                operations=combined_operations,
+                masters=final_masters,
+                form_id_allocations=allocations,
+                symbolic_references=symbolic_refs,
+                metadata=metadata,
+                home=home,
+                workspace=workspace,
+                apply=False,
+            )
+        else:
+            metadata = {"plugin": plugin_metadata, "cellOverride": report}
+            result = submit_edit(
+                target_path,
+                draft_bytes=draft,
+                operations=[operation],
+                masters=final_masters,
+                metadata=metadata,
+                apply=False,
+                home=home,
+                workspace=workspace,
+            )
+        stored_plan_id = result.get("planId")
+        if stored_plan_id:
+            report["planId"] = stored_plan_id
+            metadata["cellOverride"] = report
+            plugin_metadata["cellOverride"] = report
+            metadata["plugin"] = plugin_metadata
+            preview = dict(result.get("preview") or {})
+            existing_summary = str(preview.get("summary") or "")
+            display = f"CELL {hex32(final_raw_form_id)}" + (
+                f" ({editor_id})" if editor_id else ""
+            )
+            addition = (
+                f" Overrode {display} from {source_path.name} in WRLD children "
+                f"group {hex32(world_final_raw)}, type 4 block {block_label.hex()}, "
+                f"and type 5 sub-block {subblock_label.hex()} with type 6 cell "
+                f"children group label {final_label.hex()} ("
+                f"{'preserved' if children_preserved else 'created'})."
+            )
+            preview["summary"] = f"{existing_summary}{addition}".strip()
+            preview["cellOverride"] = report
+            preview["groupStructure"] = group_structure
+            update_plan(
+                stored_plan_id,
+                preview=preview,
+                metadata=metadata,
+                home=home,
+            )
+            result["preview"] = preview
+            result["metadata"] = metadata
+            if apply_flag:
+                applied = apply_plan(
+                    stored_plan_id,
+                    home=home,
+                    workspace=workspace,
+                    force=force_flag,
+                )
+                final = dict(applied)
+            else:
+                final = dict(result)
+        else:
+            final = dict(result)
+        report["status"] = final.get("status")
+        report["backupId"] = final.get("backupId")
+        report["verification"] = verification
+        final.update(
+            {
+                "action": "cell_override",
+                "mode": "override",
+                "targetPath": str(target_path),
+                "sourcePath": str(source_path),
+                "plugin": target_name,
+                "signature": CELL_SIGNATURE,
+                "formId": hex32(final_raw_form_id),
+                "rawFormId": final_raw_form_id,
+                "sourceFormId": hex32(source_record.form_id),
+                "sourceRawFormId": source_record.form_id,
+                "origin": origin_name,
+                "objectId": hex24(object_id),
+                "editorId": editor_id,
+                "interior": False,
+                "flags": source_flags,
+                "grid": dict(source_grid),
+                "worldspace": worldspace_info,
+                "replaced": replaced,
+                "replace": replace_flag,
+                "record": record_info,
+                "cell": report,
+                "cellOverride": report,
+                "groupStructure": group_structure,
+                "childrenGroup": group_structure["cellChildren"],
+                "childrenGroupPreserved": children_preserved,
+                "childrenGroupCreated": children_created,
+                "verification": verification,
+                "sourceMasters": list(source_plugin.masters),
+                "mastersBefore": target_masters_before,
+                "mastersAfter": final_masters,
+                "addedMasters": list(added_masters),
+                "remappedSelfRecords": remapped_self,
+                "recordCountBefore": counts_before,
+                "recordCountAfter": after_count,
+            }
+        )
+        return final
+
+
+cell_override = override_cell
 
 
 def create_cell(
