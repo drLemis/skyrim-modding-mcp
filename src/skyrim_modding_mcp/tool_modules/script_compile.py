@@ -78,8 +78,9 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         """Preview or compile one workspace Papyrus .psc script to .pex with the local Papyrus compiler.
 
         script is a script name such as "MyQuestScript" or a path to a .psc file in the workspace bundle. The default bundle is workspace/Scripts; plugin or bundle_dir selects the bundle next to a specific plugin.
-        compiler_path overrides auto-detection from the configured Skyrim game_dir/data_dir (Papyrus Compiler/PapyrusCompiler.exe). flags_file or flags overrides Data/source/scripts/TESV_Papyrus_Flags.flg. import_paths overrides the default Data/source/scripts and Data/Scripts/Source import folders.
-        The compiler runs with subprocess and no shell using -f=, repeated -i=, and -o=<temporary output folder>. The produced .pex must exist and parse as a Skyrim PEX file before a pending plan is created. Compiler stdout, stderr, return code, command, and errors are returned.
+        compiler_path overrides auto-detection from the configured Skyrim game_dir/data_dir (Papyrus Compiler/PapyrusCompiler.exe). flags_file or flags overrides Data/source/scripts/TESV_Papyrus_Flags.flg. import_paths overrides the default import folders and is searched in the given order.
+        The default import order is the workspace Scripts/Source folder first, then Data/Scripts/Source, then Data/source/scripts, so workspace scripts and SKSE-enhanced loose sources override vanilla sources.
+        The compiler runs with subprocess and no shell using -f=, one semicolon-separated -i= argument, and -o=<temporary output folder>. The produced .pex must exist and parse as a Skyrim PEX file before a pending plan is created. Compiler stdout, stderr, return code, command, importPaths, and errors are returned.
         The default is a pending plan and writes nothing to the workspace. apply=True publishes Scripts/<ScriptName>.pex atomically with a backup of any existing compiled file. On failure no partial .pex is published.
         """
         def run(engine: Any) -> dict[str, Any]:

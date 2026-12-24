@@ -664,6 +664,13 @@ def _resolve_import_paths(
     target_source: Path | None,
     workspace: str | Path | None,
 ) -> list[Path]:
+    """Return Papyrus import folders in first-match precedence order.
+
+    The Papyrus compiler accepts one semicolon-separated ``-i=`` value and
+    searches its folders in the listed order. Default imports therefore put
+    workspace sources first, then loose ``Data/Scripts/Source`` sources, then
+    the vanilla ``Data/source/scripts`` tree.
+    """
     paths: list[Path] = []
     seen: set[str] = set()
 
@@ -673,6 +680,12 @@ def _resolve_import_paths(
             raise _error(
                 f"Papyrus import path does not exist or is not a folder: {resolved}",
                 "import_path_not_found",
+                importPath=str(resolved),
+            )
+        if ";" in str(resolved):
+            raise _error(
+                f"Papyrus import path cannot contain a semicolon: {resolved}",
+                "invalid_import_paths",
                 importPath=str(resolved),
             )
         key = str(resolved).casefold() if os.name == "nt" else str(resolved)
@@ -701,31 +714,17 @@ def _resolve_import_paths(
             add(Path(str(item).strip().strip('"')), require_exists=True)
         return paths
 
+    if source_root is not None and source_root.is_dir():
+        add(source_root)
     if data_path is not None:
         for parts in (
+            ("Scripts", "Source"),
             ("source", "scripts"),
             ("Source", "Scripts"),
-            ("Scripts", "Source"),
         ):
             candidate = _resolve_case_path(data_path, parts)
             if candidate is not None and candidate.is_dir():
                 add(candidate)
-    if source_root is not None and source_root.is_dir():
-        include_source_root = True
-        if target_source is not None:
-            try:
-                siblings = [
-                    item
-                    for item in source_root.rglob("*")
-                    if item.is_file()
-                    and item.suffix.casefold() == ".psc"
-                    and item.resolve() != target_source.resolve()
-                ]
-            except OSError:
-                siblings = []
-            include_source_root = bool(siblings)
-        if include_source_root:
-            add(source_root)
     return paths
 
 
@@ -859,12 +858,15 @@ def script_compile(
     """Compile one workspace Papyrus source with the local Papyrus compiler.
 
     The compiler is invoked with ``subprocess`` and no shell, using ``-f=`` for
-    the flags file, repeated ``-i=`` import paths (Data/source/scripts and
-    Data/Scripts/Source when present), and ``-o=<temporary output folder>``.
-    The produced ``.pex`` is parsed before it is staged. The default is a
-    pending plan with no workspace write; pass ``apply=True`` to publish the
-    compiled ``.pex`` atomically. On any compiler or validation failure, no
-    ``.pex`` is published and an existing workspace target stays unchanged.
+    the flags file, one ``-i=`` argument with semicolon-separated import
+    folders in first-match precedence order (workspace ``Scripts/Source``,
+    ``Data/Scripts/Source``, then ``Data/source/scripts`` when present), and
+    ``-o=<temporary output folder>``. Explicit ``import_paths`` replace the
+    default folders and keep the caller's order. The produced ``.pex`` is
+    parsed before it is staged. The default is a pending plan with no workspace
+    write; pass ``apply=True`` to publish the compiled ``.pex`` atomically. On
+    any compiler or validation failure, no ``.pex`` is published and an
+    existing workspace target stays unchanged.
     """
     if not isinstance(apply, bool):
         raise _error("apply must be true or false.", "invalid_apply")
@@ -930,6 +932,8 @@ def script_compile(
         target_source=source_path,
         workspace=workspace,
     )
+    resolved_import_strings = [str(item) for item in resolved_imports]
+    import_argument = ";".join(resolved_import_strings) if resolved_import_strings else None
     relative_source = source_path.relative_to(source_root).as_posix()
     cwd = source_root if source_root.is_dir() else source_path.parent
     source_argument = relative_source
@@ -938,8 +942,8 @@ def script_compile(
     command.append(source_argument)
     if flags_path is not None:
         command.append(f"-f={flags_path}")
-    for import_path in resolved_imports:
-        command.append(f"-i={import_path}")
+    if import_argument is not None:
+        command.append(f"-i={import_argument}")
 
     stdout = ""
     stderr = ""
@@ -969,6 +973,8 @@ def script_compile(
                 sourcePath=str(source_path),
                 scriptName=script_name,
                 compilerPath=str(compiler),
+                importPaths=resolved_import_strings,
+                importPathArgument=import_argument,
                 command=command,
                 returncode=returncode,
                 stdout=stdout,
@@ -983,6 +989,8 @@ def script_compile(
                 sourcePath=str(source_path),
                 scriptName=script_name,
                 compilerPath=str(compiler),
+                importPaths=resolved_import_strings,
+                importPathArgument=import_argument,
                 command=command,
                 returncode=returncode,
                 stdout=stdout,
@@ -1001,6 +1009,8 @@ def script_compile(
                 sourcePath=str(source_path),
                 scriptName=script_name,
                 compilerPath=str(compiler),
+                importPaths=resolved_import_strings,
+                importPathArgument=import_argument,
                 command=command,
                 returncode=returncode,
                 stdout=stdout,
@@ -1032,6 +1042,8 @@ def script_compile(
                 sourcePath=str(source_path),
                 scriptName=script_name,
                 compilerPath=str(compiler),
+                importPaths=resolved_import_strings,
+                importPathArgument=import_argument,
                 command=command,
                 returncode=returncode,
                 stdout=stdout,
@@ -1051,6 +1063,8 @@ def script_compile(
             sourcePath=str(source_path),
             scriptName=script_name,
             compilerPath=str(compiler),
+            importPaths=resolved_import_strings,
+            importPathArgument=import_argument,
             command=command,
             returncode=returncode,
             stdout=stdout,
@@ -1081,7 +1095,8 @@ def script_compile(
     compile_info = {
         "compilerPath": str(compiler),
         "flagsFile": str(flags_path) if flags_path is not None else None,
-        "importPaths": [str(item) for item in resolved_imports],
+        "importPaths": resolved_import_strings,
+        "importPathArgument": import_argument,
         "command": command,
         "returncode": returncode,
         "stdout": stdout,
@@ -1133,7 +1148,8 @@ def script_compile(
             "relativePexPath": f"Scripts/{relative}.pex",
             "compilerPath": str(compiler),
             "flagsFile": str(flags_path) if flags_path is not None else None,
-            "importPaths": [str(item) for item in resolved_imports],
+            "importPaths": resolved_import_strings,
+            "importPathArgument": import_argument,
             "command": command,
             "returncode": returncode,
             "stdout": stdout,

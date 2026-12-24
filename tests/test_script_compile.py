@@ -372,18 +372,26 @@ def test_script_compile_builds_command_and_publishes_validated_pex(
     flags = data / "source" / "scripts" / "TESV_Papyrus_Flags.flg"
     source_dir = data / "source" / "scripts"
     loose_dir = data / "Scripts" / "Source"
+    workspace_source = workspace / "Scripts" / "Source"
+    expected_imports = [
+        str(workspace_source.resolve()),
+        str(loose_dir.resolve()),
+        str(source_dir.resolve()),
+    ]
+    expected_argument = ";".join(expected_imports)
     assert args[0] == "MyScript.psc"
     assert f"-f={flags.resolve()}" in args
-    assert f"-i={source_dir.resolve()}" in args
-    assert f"-i={loose_dir.resolve()}" in args
+    assert f"-i={expected_argument}" in args
+    assert sum(1 for arg in args if arg.startswith("-i=")) == 1
     output_args = [arg for arg in args if arg.startswith("-o=")]
     assert len(output_args) == 1
     output_temp = Path(output_args[0][3:])
     assert not output_temp.exists()
     assert result["command"][2:] == args
     assert result["flagsFile"] == str(flags.resolve())
-    assert str(source_dir.resolve()) in result["importPaths"]
-    assert str(loose_dir.resolve()) in result["importPaths"]
+    assert result["importPaths"] == expected_imports
+    assert result["importPathArgument"] == expected_argument
+    assert result["compiler"]["importPaths"] == expected_imports
 
 
 def test_script_compile_preview_writes_nothing_until_applied(
@@ -599,7 +607,15 @@ def test_script_compile_uses_local_compiler_import_paths_and_no_partial_output(
     assert command[0] == str(compiler_stub.resolve())
     assert command[1] == "ImportScript.psc"
     assert any(arg.startswith("-f=") for arg in command)
-    assert sum(1 for arg in command if arg.startswith("-i=")) == 2
+    assert sum(1 for arg in command if arg.startswith("-i=")) == 1
+    import_arg = next(arg for arg in command if arg.startswith("-i="))
+    loose_dir = data / "Scripts" / "Source"
+    source_dir = data / "source" / "scripts"
+    assert import_arg[3:].split(";") == [
+        str((workspace / "Scripts" / "Source").resolve()),
+        str(loose_dir.resolve()),
+        str(source_dir.resolve()),
+    ]
 
 
 # ---------------------------------------------------------------------------
