@@ -2055,6 +2055,7 @@ def container_create(
     template: Any = None,
     template_plugin: Any = None,
     editor_id: str | None = None,
+    name: Any = None,
     items: Any = None,
     count: Any = None,
     weight: Any = None,
@@ -2074,9 +2075,11 @@ def container_create(
     """Create and stage or apply a new CONT container record.
 
     When template is supplied, the template record's model, flags, weight,
-    and other subrecords are cloned before any supplied item or field
-    overrides are applied. Raw creation without a template builds OBND, COCT,
-    items, and DATA. Items are ordered and each entry accepts an item
+    and other subrecords are cloned before any supplied item, name, count,
+    weight, or flag overrides are applied. name sets the FULL display name as
+    inline text for a non-localized target plugin or as a 32-bit string table
+    ID for a localized target plugin. Raw creation without a template builds
+    OBND, optional FULL, COCT, items, and DATA. Items are ordered and each entry accepts an item
     reference plus an optional count and extra data. Count defaults to the
     number of items and may be set explicitly. Template flags accept an
     integer, names, a name list, or a name map. Missing references raise a
@@ -2124,6 +2127,18 @@ def container_create(
         metadata = {}
     base_plugin = _records.parse_plugin_bytes(base_bytes, name=target_name)
     base_masters = list(base_plugin.masters)
+    target_localized = _new_records._is_localized_plugin(base_plugin)
+    name_payload: bytes | None = None
+    if name is not None:
+        try:
+            name_payload, _name_value = _new_records.encode_display_name(
+                name,
+                localized=target_localized,
+                code="invalid_container_name",
+                label="name",
+            )
+        except EditingError as exc:
+            raise _wrap_authoring_error(error_cls, exc) from exc
     template_info = _load_template_info(
         template,
         template_plugin,
@@ -2155,6 +2170,8 @@ def container_create(
     preserved_template_subs: list[tuple[bytes, bytes]] = []
     if template_info is not None:
         template_subs = list(template_info["subrecords"])
+        if name_payload is not None:
+            template_subs = _with_container_name(template_subs, name_payload)
         template_has_data = any(sig == b"DATA" for sig, _ in template_subs)
         flags_override = flag_value
         weight_override = weight_value
@@ -2237,10 +2254,10 @@ def container_create(
                 field="count",
                 value=final_count,
             )
-        raw_subrecords = [
-            (b"OBND", _OBND_ZERO),
-            (b"COCT", struct.pack("<I", final_count)),
-        ]
+        raw_subrecords = [(b"OBND", _OBND_ZERO)]
+        if name_payload is not None:
+            raw_subrecords.append((b"FULL", name_payload))
+        raw_subrecords.append((b"COCT", struct.pack("<I", final_count)))
         for entry in parsed_items:
             raw_subrecords.extend(_encode_container_entry(entry, resolver))
         raw_subrecords.append(
@@ -2268,6 +2285,8 @@ def container_create(
             "source": "template" if template_info is not None else "raw",
             "template": _template_brief(template_info),
         }
+        if name is not None:
+            report["name"] = name
         change = _entry_change_summary(
             [], parsed["items"], leveled=False, label="items"
         )
@@ -3243,6 +3262,50 @@ def container_edit(
         home=home,
         workspace=workspace,
     )
+
+
+def _with_container_name(
+    subrecords: list[tuple[bytes, bytes]], payload: bytes
+) -> list[tuple[bytes, bytes]]:
+    """Replace or insert a CONT FULL subrecord in schema order."""
+    updated: list[tuple[bytes, bytes]] = []
+    replaced = False
+    for signature, item_payload in subrecords:
+        if signature == b"FULL":
+            if not replaced:
+                updated.append((b"FULL", bytes(payload)))
+                replaced = True
+            continue
+        updated.append((signature, bytes(item_payload)))
+    if not replaced:
+        insert_at = next(
+            (
+                index
+                for index, (signature, _payload) in enumerate(updated)
+                if signature in (b"MODL", b"MODS")
+            ),
+            None,
+        )
+        if insert_at is None:
+            insert_at = next(
+                (
+                    index + 1
+                    for index, (signature, _payload) in enumerate(updated)
+                    if signature == b"OBND"
+                ),
+                None,
+            )
+        if insert_at is None:
+            insert_at = next(
+                (
+                    index + 1
+                    for index, (signature, _payload) in enumerate(updated)
+                    if signature == b"EDID"
+                ),
+                0,
+            )
+        updated.insert(insert_at, (b"FULL", bytes(payload)))
+    return updated
 
 
 def _rebuild_container_subrecords(

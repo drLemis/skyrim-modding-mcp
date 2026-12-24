@@ -455,7 +455,9 @@ def _schema_formids_for_records(
                                 continue
                             values: list[int] = []
                             try:
-                                view = context.view(child)
+                                view = context.view(
+                                    child, localized=bool(plugin.is_localized)
+                                )
                                 try:
                                     _collect_typed_formids(view.fields(), values)
                                 finally:
