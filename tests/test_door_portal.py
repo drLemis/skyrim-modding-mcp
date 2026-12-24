@@ -425,13 +425,13 @@ def test_new_cell_door_pair_preview_apply_xtel_and_reopen(
         "<6f", 11.0, 12.0, 13.0, 0.0, 0.0, 0.5
     )
     assert ext_subs[b"XTEL"] == struct.pack(
-        "<I6f", int_raw, 11.0, 12.0, 13.0, 0.0, 0.0, 0.5
+        "<I6fI", int_raw, 11.0, 12.0, 13.0, 0.0, 0.0, 0.5, 0
     )
     assert int_subs[b"XTEL"] == struct.pack(
-        "<I6f", ext_raw, 100.0, 200.0, 300.0, 0.0, 0.0, 1.25
+        "<I6fI", ext_raw, 100.0, 200.0, 300.0, 0.0, 0.0, 1.25, 0
     )
-    assert len(ext_subs[b"XTEL"]) == 28
-    assert len(int_subs[b"XTEL"]) == 28
+    assert len(ext_subs[b"XTEL"]) == 32
+    assert len(int_subs[b"XTEL"]) == 32
 
     ext_cell_raw = int(preview["exterior"]["cell"]["rawFormId"])
     int_cell_raw = int(preview["interior"]["cell"]["rawFormId"])
@@ -553,7 +553,7 @@ def test_exterior_override_cell_door_injection_and_temporary_group(
     ext_subs = dict(editing.parse_subrecords(ext_record.data))
     int_subs = dict(editing.parse_subrecords(int_record.data))
     assert ext_subs[b"XTEL"] == struct.pack(
-        "<I6f",
+        "<I6fI",
         created["interior"]["rawFormId"],
         4.0,
         5.0,
@@ -561,9 +561,10 @@ def test_exterior_override_cell_door_injection_and_temporary_group(
         0.0,
         1.0,
         0.0,
+        0,
     )
     assert int_subs[b"XTEL"] == struct.pack(
-        "<I6f",
+        "<I6fI",
         ext_raw,
         1.0,
         2.0,
@@ -571,6 +572,7 @@ def test_exterior_override_cell_door_injection_and_temporary_group(
         0.0,
         0.0,
         0.0,
+        0,
     )
     # Existing overridden CELL fields remain intact.
     snap = editing.parse_plugin_bytes(target.read_bytes(), name=target.name)
@@ -778,18 +780,21 @@ def test_door_master_addition_remaps_existing_cells_and_references(
 
 def test_xtel_encoding_and_decoding_layout() -> None:
     payload = editing.encode_xtel(
-        0x02000802, [1.5, -2.25, 3.0], [0.1, 0.2, 0.3]
+        0x02000802, [1.5, -2.25, 3.0], [0.1, 0.2, 0.3], flags=0x5
     )
-    assert len(payload) == 28
-    assert payload == struct.pack("<I6f", 0x02000802, 1.5, -2.25, 3.0, 0.1, 0.2, 0.3)
+    assert len(payload) == 32
+    assert payload == struct.pack(
+        "<I6fI", 0x02000802, 1.5, -2.25, 3.0, 0.1, 0.2, 0.3, 0x5
+    )
     decoded = editing.decode_xtel(payload)
     assert decoded["rawFormId"] == 0x02000802
     assert decoded["formId"] == "0x02000802"
     assert decoded["position"] == {"x": 1.5, "y": -2.25, "z": 3.0}
     assert decoded["rotation"] == pytest.approx({"x": 0.1, "y": 0.2, "z": 0.3})
-    # Rotation defaults to zero when omitted.
+    assert decoded["flags"] == 0x5
+    # Rotation and flags default to zero when omitted.
     assert editing.encode_xtel(0x01000800, [0.0, 0.0, 0.0]) == struct.pack(
-        "<I6f", 0x01000800, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        "<I6fI", 0x01000800, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0
     )
     for bad in (
         lambda: editing.encode_xtel(True, [0.0, 0.0, 0.0]),
@@ -797,7 +802,13 @@ def test_xtel_encoding_and_decoding_layout() -> None:
         lambda: editing.encode_xtel(1, [0.0, 0.0]),
         lambda: editing.encode_xtel(1, None),
         lambda: editing.encode_xtel(1, [float("nan"), 0.0, 0.0]),
+        lambda: editing.encode_xtel(1, [0.0, 0.0, 0.0], flags=True),
+        lambda: editing.encode_xtel(1, [0.0, 0.0, 0.0], flags=-1),
+        lambda: editing.encode_xtel(1, [0.0, 0.0, 0.0], flags=0x100000000),
         lambda: editing.decode_xtel(b"\x00" * 27),
+        lambda: editing.decode_xtel(b"\x00" * 28),
+        lambda: editing.decode_xtel(b"\x00" * 31),
+        lambda: editing.decode_xtel(b"\x00" * 33),
     ):
         with pytest.raises(EditingError) as exc_info:
             bad()
@@ -896,10 +907,10 @@ def test_link_existing_doors_inserts_xtel_preserves_fields_and_reciprocal(
     assert a_subs[b"XSCL"] == struct.pack("<f", 1.0)
     assert b_subs[b"XSCL"] == struct.pack("<f", 1.0)
     assert a_subs[b"XTEL"] == struct.pack(
-        "<I6f", b_raw, 40.0, 50.0, 60.0, 0.0, 0.5, 0.0
+        "<I6fI", b_raw, 40.0, 50.0, 60.0, 0.0, 0.5, 0.0, 0
     )
     assert b_subs[b"XTEL"] == struct.pack(
-        "<I6f", a_raw, 10.0, 20.0, 30.0, 0.0, 0.0, 1.0
+        "<I6fI", a_raw, 10.0, 20.0, 30.0, 0.0, 0.0, 1.0, 0
     )
     parsed = editing.parse_plugin_bytes(target.read_bytes(), name=target.name)
     _ref, ancestors_a, _pa, _ia = _find_record_path(parsed, a_raw, b"REFR")
@@ -928,10 +939,10 @@ def test_link_existing_doors_inserts_xtel_preserves_fields_and_reciprocal(
     a_subs = _raw_subrecords(target, a_raw)
     b_subs = _raw_subrecords(target, b_raw)
     assert a_subs[b"XTEL"] == struct.pack(
-        "<I6f", b_raw, 7.0, 8.0, 9.0, 0.0, 0.0, 0.25
+        "<I6fI", b_raw, 7.0, 8.0, 9.0, 0.0, 0.0, 0.25, 0
     )
     assert b_subs[b"XTEL"] == struct.pack(
-        "<I6f", a_raw, -7.0, -8.0, -9.0, 0.0, 0.0, 1.0
+        "<I6fI", a_raw, -7.0, -8.0, -9.0, 0.0, 0.0, 1.0, 0
     )
     # Non-XTEL fields stayed intact.
     assert a_subs[b"DATA"] == struct.pack("<6f", 10.0, 20.0, 30.0, 0.0, 0.0, 1.0)
@@ -1098,10 +1109,10 @@ def test_link_existing_doors_without_xtel_and_symbolic_plan(
         b"DATA",
     ]
     assert a_subs[b"XTEL"] == struct.pack(
-        "<I6f", ref_b["rawFormId"], 2.0, 2.0, 2.0, 0.0, 0.0, 0.0
+        "<I6fI", ref_b["rawFormId"], 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0
     )
     assert b_subs[b"XTEL"] == struct.pack(
-        "<I6f", ref_a["rawFormId"], 1.0, 1.0, 1.0, 0.0, 0.0, 0.0
+        "<I6fI", ref_a["rawFormId"], 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0
     )
 
 
