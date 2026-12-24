@@ -155,6 +155,13 @@ from .quests import (
     quest_create,
     quest_edit,
 )
+from .scenes import (
+    SceneAuthoringError,
+    create_scene,
+    edit_scene,
+    scene_create,
+    scene_edit,
+)
 from .vmad_edit import (
     SUPPORTED_OPERATIONS as VMAD_OPERATIONS,
     VmadEditError,
@@ -236,6 +243,7 @@ __all__ = [
     "package_link",
     "DialogueAuthoringError",
     "QuestAuthoringError",
+    "SceneAuthoringError",
     "WorldspaceCreateError",
     "LandscapeError",
     "NavmeshError",
@@ -273,6 +281,10 @@ __all__ = [
     "quest_create",
     "quest_edit",
     "edit_quest",
+    "create_scene",
+    "scene_create",
+    "scene_edit",
+    "edit_scene",
     "copy_record_override",
     "container_create",
     "npc_create",
