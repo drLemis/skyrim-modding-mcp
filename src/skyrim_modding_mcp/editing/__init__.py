@@ -80,6 +80,13 @@ from .worldspaces import (
     create_worldspace,
     worldspace_create,
 )
+from .vmad_edit import (
+    SUPPORTED_OPERATIONS as VMAD_OPERATIONS,
+    VmadEditError,
+    edit_vmad_bytes,
+    encode_vmad,
+    vmad_edit,
+)
 from .store import (
     create_backup,
     delete_plan,
@@ -110,6 +117,8 @@ __all__ = [
     "RAW_PAYLOAD_ENCODINGS",
     "RecordCreateError",
     "RecordEditError",
+    "VmadEditError",
+    "VMAD_OPERATIONS",
     "ParsedPlugin",
     "RawGroup",
     "RawRecord",
@@ -141,6 +150,9 @@ __all__ = [
     "delete_plan",
     "discard_plan",
     "edit_history",
+    "edit_vmad_bytes",
+    "encode_vmad",
+    "vmad_edit",
     "file_stamp",
     "history",
     "home_dir",
