@@ -20,6 +20,7 @@ from .paths import (
     stamps_equal,
 )
 from .service import submit_edit
+from .scripts import ScriptError, collect_script_bundle
 from .store import create_backup, record_history_event, save_backup_meta, utc_now
 from .validation import PLUGIN_SUFFIXES, run_validators
 
@@ -896,7 +897,55 @@ def install_plugin(
                 conflicts=string_conflicts,
             )
 
+        script_bundle = collect_script_bundle(source.parent, allow_stale=force)
+        script_validation = script_bundle["validation"]
+        if not script_validation.get("ok", False):
+            raise PluginError(
+                f"Source plugin script bundle failed validation: {source.parent}",
+                code="validation_failed",
+                sourcePath=str(source),
+                scriptBundleDir=script_bundle["sourceDir"],
+                validation=script_validation,
+            )
+        script_targets: list[tuple[Path, Path, bytes, dict[str, Any]]] = []
+        script_conflicts: list[str] = []
+        for entry in script_bundle["files"]:
+            destination = data_path / Path(entry["relativePath"])
+            if destination.exists() and not destination.is_file():
+                raise PluginError(
+                    f"Destination script path is not a file: {destination}",
+                    code="invalid_target",
+                    targetPath=str(destination),
+                )
+            if destination.exists() and not overwrite:
+                script_conflicts.append(str(destination))
+            script_targets.append(
+                (
+                    Path(entry["sourcePath"]),
+                    destination,
+                    entry["data"],
+                    entry,
+                )
+            )
+        if script_conflicts:
+            raise PluginError(
+                "Destination script file already exists; pass overwrite=True to replace it: "
+                + ", ".join(script_conflicts),
+                code="target_exists",
+                targetPath=script_conflicts[0],
+                conflicts=script_conflicts,
+            )
+
         initial_stamp = file_stamp(target) if target.exists() else None
+        initial_other_stamps: dict[Path, dict[str, Any] | None] = {}
+        for _, destination, _, _ in script_targets:
+            initial_other_stamps[destination] = (
+                file_stamp(destination) if destination.exists() else None
+            )
+        for _, destination, _ in string_targets:
+            initial_other_stamps[destination] = (
+                file_stamp(destination) if destination.exists() else None
+            )
         backup = None
         if initial_stamp is not None:
             backup = create_backup(target, home=home, kind="install")
@@ -907,20 +956,46 @@ def install_plugin(
                 if saved is not None:
                     string_backup_metas.append(saved)
         string_backups = [str(saved["backupId"]) for saved in string_backup_metas]
+        script_backup_metas: list[dict[str, Any]] = []
+        for _, destination, _, _ in script_targets:
+            if destination.is_file():
+                saved = create_backup(destination, home=home, kind="install-scripts")
+                if saved is not None:
+                    script_backup_metas.append(saved)
+        script_backups = [str(saved["backupId"]) for saved in script_backup_metas]
 
         backup_by_path: dict[Path, Path] = {}
         if backup is not None:
             backup_by_path[target] = Path(backup["backupPath"])
         for saved in string_backup_metas:
             backup_by_path[Path(saved["targetPath"])] = Path(saved["backupPath"])
+        for saved in script_backup_metas:
+            backup_by_path[Path(saved["targetPath"])] = Path(saved["backupPath"])
 
         staged_paths: list[Path | None] = []
         staged_dests: list[Path] = []
         replaced: list[Path] = []
+        created_dirs: list[Path] = []
+        install_failed = False
+
+        def note_created_dirs(destination: Path) -> None:
+            current = destination.parent
+            while not current.exists():
+                created_dirs.append(current)
+                if current.parent == current:
+                    break
+                current = current.parent
+
         try:
             for _, destination, data in string_targets:
+                note_created_dirs(destination)
                 staged_paths.append(_write_temp_file(destination, data))
                 staged_dests.append(destination)
+            for _, destination, data, _ in script_targets:
+                note_created_dirs(destination)
+                staged_paths.append(_write_temp_file(destination, data))
+                staged_dests.append(destination)
+            note_created_dirs(target)
             staged_paths.append(_write_temp_file(target, source_bytes))
             staged_dests.append(target)
             current_stamp = file_stamp(target) if target.exists() else None
@@ -931,6 +1006,18 @@ def install_plugin(
                     expectedStamp=initial_stamp,
                     currentStamp=current_stamp,
                 )
+            if not force:
+                for destination, expected_stamp in initial_other_stamps.items():
+                    current_other = (
+                        file_stamp(destination) if destination.exists() else None
+                    )
+                    if not stamps_equal(expected_stamp, current_other):
+                        raise StaleFileError(
+                            f"Destination file changed while installing: {destination}",
+                            targetPath=str(destination),
+                            expectedStamp=expected_stamp,
+                            currentStamp=current_other,
+                        )
             for index, destination in enumerate(staged_dests):
                 temp_path = staged_paths[index]
                 assert temp_path is not None
@@ -938,6 +1025,7 @@ def install_plugin(
                 staged_paths[index] = None
                 replaced.append(destination)
         except BaseException:
+            install_failed = True
             for destination in reversed(replaced):
                 backup_path = backup_by_path.get(destination)
                 try:
@@ -958,10 +1046,46 @@ def install_plugin(
             for temp_path in staged_paths:
                 if temp_path is not None:
                     _unlink_quiet(temp_path)
+            if install_failed:
+                for directory in sorted(
+                    set(created_dirs),
+                    key=lambda item: len(item.parts),
+                    reverse=True,
+                ):
+                    try:
+                        if directory.is_dir():
+                            directory.rmdir()
+                    except OSError:
+                        pass
 
         new_stamp = file_stamp(target)
         if backup is not None:
             backup = save_backup_meta({**backup, "appliedStamp": new_stamp}, home=home)
+        updated_string_backups: list[dict[str, Any]] = []
+        for saved in string_backup_metas:
+            updated_string_backups.append(
+                save_backup_meta(
+                    {
+                        **saved,
+                        "appliedStamp": file_stamp(Path(saved["targetPath"])),
+                    },
+                    home=home,
+                )
+            )
+        updated_script_backups: list[dict[str, Any]] = []
+        for saved in script_backup_metas:
+            updated_script_backups.append(
+                save_backup_meta(
+                    {
+                        **saved,
+                        "appliedStamp": file_stamp(Path(saved["targetPath"])),
+                    },
+                    home=home,
+                )
+            )
+        script_backups = [
+            str(saved["backupId"]) for saved in updated_script_backups
+        ]
         record_history_event(
             "plugin_installed",
             home=home,
@@ -972,6 +1096,7 @@ def install_plugin(
             kind=kind_key,
             sha256=new_stamp["sha256"] if new_stamp else None,
             strings=len(string_targets),
+            scripts=len(script_targets),
             localized=bool(info["localized"]),
         )
 
@@ -986,6 +1111,22 @@ def install_plugin(
                     "error": f"{type(exc).__name__}: {exc}",
                 }
 
+        copied_scripts = [
+            entry["relativePath"]
+            for _, _, _, entry in sorted(
+                script_targets, key=lambda item: item[3]["relativePath"].casefold()
+            )
+        ]
+        compiled_scripts = [
+            entry["relativePath"]
+            for _, _, _, entry in script_targets
+            if entry["role"] == "compiled"
+        ]
+        source_scripts = [
+            entry["relativePath"]
+            for _, _, _, entry in script_targets
+            if entry["role"] == "source"
+        ]
         return {
             "ok": True,
             "installed": True,
@@ -1023,6 +1164,20 @@ def install_plugin(
                     )
                 ),
                 "validation": table_validation,
+            },
+            "scripts": {
+                "sourceDir": script_bundle["sourceDir"],
+                "copied": copied_scripts,
+                "compiled": compiled_scripts,
+                "sources": source_scripts,
+                "count": len(copied_scripts),
+                "compiledCount": len(compiled_scripts),
+                "sourceCount": len(source_scripts),
+                "backupIds": script_backups,
+                "backups": updated_script_backups,
+                "validation": script_validation,
+                "stale": script_bundle["stale"],
+                "warnings": script_bundle["warnings"],
             },
             "bundle": {
                 "manifest": manifest_info,
