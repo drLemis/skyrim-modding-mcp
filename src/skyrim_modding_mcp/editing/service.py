@@ -47,12 +47,18 @@ from .validation import run_validators, validate_draft_bytes, validation_result
 _UNSET = object()
 
 
-def _write_temp_file(target: Path, data: bytes) -> Path:
-    target.parent.mkdir(parents=True, exist_ok=True)
+def _write_temp_file(
+    target: Path,
+    data: bytes,
+    *,
+    directory: Path | None = None,
+) -> Path:
+    parent = Path(directory) if directory is not None else target.parent
+    parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(
         prefix=f".{target.name}.",
         suffix=".tmp",
-        dir=target.parent,
+        dir=parent,
     )
     temp_path = Path(temp_name)
     try:
@@ -414,7 +420,12 @@ def apply_plan(
                 home=home,
                 workspace=workspace,
             )
-        temp_path: Path | None = _write_temp_file(target, draft)
+        temp_directory = (
+            Path(plan["draftPath"]).parent if bundle_plan else None
+        )
+        temp_path: Path | None = _write_temp_file(
+            target, draft, directory=temp_directory
+        )
         try:
             validation = run_validators(temp_path, target_path=target, plan=plan)
             if bundle_plan and validation["ok"]:

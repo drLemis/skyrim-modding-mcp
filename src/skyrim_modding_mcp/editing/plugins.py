@@ -900,19 +900,29 @@ def install_plugin(
         backup = None
         if initial_stamp is not None:
             backup = create_backup(target, home=home, kind="install")
-        string_backups: list[str] = []
+        string_backup_metas: list[dict[str, Any]] = []
         for _, destination, _ in string_targets:
             if destination.is_file():
                 saved = create_backup(destination, home=home, kind="install-strings")
                 if saved is not None:
-                    string_backups.append(saved["backupId"])
+                    string_backup_metas.append(saved)
+        string_backups = [str(saved["backupId"]) for saved in string_backup_metas]
 
-        temp_path: Path | None = None
+        backup_by_path: dict[Path, Path] = {}
+        if backup is not None:
+            backup_by_path[target] = Path(backup["backupPath"])
+        for saved in string_backup_metas:
+            backup_by_path[Path(saved["targetPath"])] = Path(saved["backupPath"])
+
+        staged_paths: list[Path | None] = []
+        staged_dests: list[Path] = []
+        replaced: list[Path] = []
         try:
             for _, destination, data in string_targets:
-                temp_path = _write_temp_file(destination, data)
-                os.replace(temp_path, destination)
-                temp_path = None
+                staged_paths.append(_write_temp_file(destination, data))
+                staged_dests.append(destination)
+            staged_paths.append(_write_temp_file(target, source_bytes))
+            staged_dests.append(target)
             current_stamp = file_stamp(target) if target.exists() else None
             if not force and not stamps_equal(initial_stamp, current_stamp):
                 raise StaleFileError(
@@ -921,11 +931,33 @@ def install_plugin(
                     expectedStamp=initial_stamp,
                     currentStamp=current_stamp,
                 )
-            temp_path = _write_temp_file(target, source_bytes)
-            os.replace(temp_path, target)
-            temp_path = None
+            for index, destination in enumerate(staged_dests):
+                temp_path = staged_paths[index]
+                assert temp_path is not None
+                os.replace(temp_path, destination)
+                staged_paths[index] = None
+                replaced.append(destination)
+        except BaseException:
+            for destination in reversed(replaced):
+                backup_path = backup_by_path.get(destination)
+                try:
+                    if backup_path is not None and backup_path.is_file():
+                        restore_temp = _write_temp_file(
+                            destination, backup_path.read_bytes()
+                        )
+                        try:
+                            os.replace(restore_temp, destination)
+                        finally:
+                            _unlink_quiet(restore_temp)
+                    elif destination.exists():
+                        destination.unlink()
+                except OSError:
+                    pass
+            raise
         finally:
-            _unlink_quiet(temp_path)
+            for temp_path in staged_paths:
+                if temp_path is not None:
+                    _unlink_quiet(temp_path)
 
         new_stamp = file_stamp(target)
         if backup is not None:

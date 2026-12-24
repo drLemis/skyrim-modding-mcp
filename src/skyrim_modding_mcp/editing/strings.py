@@ -924,35 +924,70 @@ def publish_plan_bundle(
             if saved is not None:
                 supporting_backups.append(saved)
 
-    published_files: list[dict[str, Any]] = []
-    if not output_dir.exists():
-        output_dir.parent.mkdir(parents=True, exist_ok=True)
-        temp_dir = Path(
-            tempfile.mkdtemp(prefix=f".{output_dir.name}.", dir=output_dir.parent)
+    backup_by_path: dict[Path, Path] = {}
+    if primary_backup is not None:
+        backup_by_path[Path(primary_backup["targetPath"])] = Path(
+            primary_backup["backupPath"]
         )
-        try:
-            for rel, data in payloads.items():
-                destination = temp_dir / rel
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                with destination.open("wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            os.rename(temp_dir, output_dir)
-            temp_dir = None  # type: ignore[assignment]
-        finally:
-            if temp_dir is not None and temp_dir.exists():
-                shutil.rmtree(temp_dir, ignore_errors=True)
-    else:
-        for rel in sorted(payloads):
-            data = payloads[rel]
-            destination = output_dir / rel
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            temp_path = _write_temp_file(destination, data)
+    for saved in supporting_backups:
+        backup_by_path[Path(saved["targetPath"])] = Path(saved["backupPath"])
+
+    published_files: list[dict[str, Any]] = []
+    replaced: list[Path] = []
+    created_dir = False
+    try:
+        if not output_dir.exists():
+            output_dir.parent.mkdir(parents=True, exist_ok=True)
+            temp_dir = Path(
+                tempfile.mkdtemp(prefix=f".{output_dir.name}.", dir=output_dir.parent)
+            )
             try:
-                os.replace(temp_path, destination)
+                for rel, data in payloads.items():
+                    destination = temp_dir / rel
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    with destination.open("wb") as stream:
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                os.rename(temp_dir, output_dir)
+                temp_dir = None  # type: ignore[assignment]
+                created_dir = True
+                replaced = [output_dir / rel for rel in payloads]
             finally:
-                _unlink_quiet(temp_path)
+                if temp_dir is not None and temp_dir.exists():
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+        else:
+            for rel in sorted(payloads):
+                data = payloads[rel]
+                destination = output_dir / rel
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                temp_path = _write_temp_file(destination, data)
+                try:
+                    os.replace(temp_path, destination)
+                    temp_path = None  # type: ignore[assignment]
+                    replaced.append(destination)
+                finally:
+                    _unlink_quiet(temp_path)
+    except BaseException:
+        if created_dir and output_dir.exists():
+            shutil.rmtree(output_dir, ignore_errors=True)
+        else:
+            for destination in reversed(replaced):
+                backup_path = backup_by_path.get(destination)
+                try:
+                    if backup_path is not None and backup_path.is_file():
+                        restore_temp = _write_temp_file(
+                            destination, backup_path.read_bytes()
+                        )
+                        try:
+                            os.replace(restore_temp, destination)
+                        finally:
+                            _unlink_quiet(restore_temp)
+                    elif destination.exists():
+                        destination.unlink()
+                except OSError:
+                    pass
+        raise
 
     new_stamp = file_stamp(target_plugin)
     if primary_backup is not None:
