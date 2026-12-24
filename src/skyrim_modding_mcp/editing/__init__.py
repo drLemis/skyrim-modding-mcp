@@ -74,6 +74,12 @@ from .new_records import (
     record_create,
     resolve_plan_for_apply,
 )
+from .worldspaces import (
+    WorldspaceCreateError,
+    build_worldspace_subrecords,
+    create_worldspace,
+    worldspace_create,
+)
 from .store import (
     create_backup,
     delete_plan,
@@ -108,9 +114,11 @@ __all__ = [
     "RawGroup",
     "RawRecord",
     "ValidationFailedError",
+    "WorldspaceCreateError",
     "allocate_local_form_id",
     "append_plan_step",
     "apply_plan",
+    "build_worldspace_subrecords",
     "copy_record_override",
     "create_record",
     "delete_record",
@@ -129,6 +137,7 @@ __all__ = [
     "create_backup",
     "create_plan",
     "create_plugin",
+    "create_worldspace",
     "delete_plan",
     "discard_plan",
     "edit_history",
@@ -167,4 +176,5 @@ __all__ = [
     "validate_draft_bytes",
     "validation_result",
     "workspace_dir",
+    "worldspace_create",
 ]
