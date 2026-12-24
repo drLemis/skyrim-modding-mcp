@@ -617,6 +617,13 @@ class Engine:
             "errors": list(snapshot.get("errors") or []),
         }
 
+    def refresh_load_order(self, *, wait_seconds: float = 10.0) -> dict[str, Any]:
+        """Clear the cached load order and refresh the index and load order."""
+        with self.lock:
+            self._order = []
+            self._order_info = {}
+        return self.refresh_index(wait_seconds=wait_seconds)
+
     def shutdown(self) -> None:
         with self.lock:
             self._close_handles()
