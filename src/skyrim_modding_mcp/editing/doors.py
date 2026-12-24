@@ -721,7 +721,8 @@ def _validate_door_source(
     base_plugin: _records.ParsedPlugin,
     workspace: str | Path | None,
     lookup_record: Callable[[Any], Any] | None,
-) -> None:
+    name_override: bool = False,
+) -> dict[str, Any] | None:
     if template is not None and subrecords is not None:
         raise _error(
             "Pass either template or subrecords, not both.",
@@ -766,7 +767,7 @@ def _validate_door_source(
             code="invalid_template",
             source=info["sourceName"],
         )
-        return
+        return info
     try:
         specs = _new_records._normalize_subrecords(subrecords)
     except EditingError as exc:
@@ -784,7 +785,10 @@ def _validate_door_source(
         except EditingError as exc:
             raise _wrap(exc) from exc
         decoded.append((spec["signature"], payload))
+    if name_override and not any(sig == b"FULL" for sig, _ in decoded):
+        decoded.append((b"FULL", b"Override\x00"))
     _validate_door_fields(decoded, editor_id=editor_id, code="invalid_door_record")
+    return None
 
 
 def _create_door_reference(
@@ -1363,6 +1367,7 @@ def create_door(
     target: str | Path,
     *,
     editor_id: Any = None,
+    name: Any = None,
     template: Any = None,
     template_plugin: str | Path | None = None,
     subrecords: list[Any] | None = None,
@@ -1409,6 +1414,8 @@ def create_door(
     """Plan or create a DOOR base record, optionally with a paired door in two cells.
 
     The DOOR base is cloned from a DOOR template or built from raw subrecords.
+    name sets the FULL display name as inline text for a non-localized target
+    plugin or as a 32-bit string table ID for a localized target plugin.
     When exterior and interior reference specs are supplied, two persistent
     REFR records are placed in the target cells with NAME pointing at the new
     DOOR base and reciprocal 28-byte XTEL payloads linking the two references.
@@ -1518,7 +1525,19 @@ def create_door(
                 detail=getattr(exc, "message", str(exc)),
             ) from exc
         base_masters = list(base_plugin.masters)
-        _validate_door_source(
+        clean_name_value: Any = None
+        if name is not None:
+            target_localized = _new_records._is_localized_plugin(base_plugin)
+            try:
+                _name_payload, clean_name_value = _new_records.encode_display_name(
+                    name,
+                    localized=target_localized,
+                    code="invalid_door_name",
+                    label="name",
+                )
+            except EditingError as exc:
+                raise _wrap(exc) from exc
+        door_template_info = _validate_door_source(
             template=template,
             template_plugin=template_plugin,
             subrecords=subrecords,
@@ -1529,7 +1548,56 @@ def create_door(
             base_plugin=base_plugin,
             workspace=workspace,
             lookup_record=lookup_record,
+            name_override=clean_name_value is not None,
         )
+        create_fields = fields
+        create_operations = operations
+        if clean_name_value is not None:
+            combined_fields: list[dict[str, Any]] = list(fields or [])
+            if operations:
+                combined_fields.extend(operations)
+            has_full = False
+            if door_template_info is not None:
+                has_full = any(
+                    signature == b"FULL"
+                    for signature, _payload in door_template_info["subrecords"]
+                )
+            elif subrecords:
+                for item in subrecords:
+                    signature_value: Any = None
+                    if isinstance(item, (list, tuple)) and len(item) == 2:
+                        signature_value = item[0]
+                    elif isinstance(item, dict):
+                        for key in (
+                            "signature",
+                            "rawSignature",
+                            "raw_signature",
+                            "subrecordSignature",
+                            "subrecord",
+                        ):
+                            if key in item:
+                                signature_value = item[key]
+                                break
+                    if isinstance(signature_value, (bytes, bytearray)):
+                        signature_text = bytes(signature_value).decode(
+                            "ascii", "replace"
+                        )
+                    elif isinstance(signature_value, str):
+                        signature_text = signature_value
+                    else:
+                        continue
+                    if signature_text.strip().upper() == "FULL":
+                        has_full = True
+                        break
+            combined_fields.append(
+                {
+                    "op": "set" if has_full else "insert",
+                    "path": "DOOR/3:Name",
+                    "value": clean_name_value,
+                }
+            )
+            create_fields = combined_fields
+            create_operations = None
         _check_duplicate_symbols(
             symbolic_refs,
             [
@@ -1572,8 +1640,8 @@ def create_door(
                 template=template,
                 template_plugin=template_plugin,
                 subrecords=subrecords if template is None else None,
-                fields=fields,
-                operations=operations,
+                fields=create_fields,
+                operations=create_operations,
                 flags=flags,
                 form_version=form_version,
                 symbol=clean_symbol,

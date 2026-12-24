@@ -25,6 +25,7 @@ from .store import read_draft
 from .validation import validation_result
 
 LIGHT_FLAG = 0x00000200
+LOCALIZED_FLAG = 0x00000080
 COMPRESSED_FLAG = _records.COMPRESSED_FLAG
 LIGHT_OBJECT_MIN = 0x000800
 LIGHT_OBJECT_MAX = 0x000FFF
@@ -77,6 +78,10 @@ def _plugin_flags(plugin: _records.ParsedPlugin) -> int:
 
 def _is_light_plugin(plugin: _records.ParsedPlugin, plugin_name: str) -> bool:
     return bool(_plugin_flags(plugin) & LIGHT_FLAG) or plugin_name.lower().endswith(".esl")
+
+
+def _is_localized_plugin(plugin: _records.ParsedPlugin) -> bool:
+    return bool(_plugin_flags(plugin) & LOCALIZED_FLAG)
 
 
 def _local_object_ids(
@@ -269,6 +274,62 @@ def _record_form_version(record: _records.RawRecord) -> int:
 
 def _header_tail(form_version: int) -> bytes:
     return b"\x00\x00\x00\x00" + struct.pack("<H", form_version) + b"\x00\x00"
+
+
+def encode_display_name(
+    value: Any,
+    *,
+    localized: bool,
+    code: str = "invalid_name",
+    label: str = "name",
+) -> tuple[bytes, Any]:
+    """Encode a FULL display name for a localized or non-localized plugin.
+
+    Localized plugins store a 32-bit string table ID; non-localized plugins
+    store inline Windows-compatible text with a terminating NUL. Returns the
+    raw subrecord payload and the normalized schema value.
+    """
+    if localized:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 0 <= value <= 0xFFFFFFFF
+        ):
+            raise _error(
+                f"Localized plugins store {label} as a 32-bit string table ID; "
+                "pass an integer string ID.",
+                code,
+                field=label,
+                localized=True,
+            )
+        return struct.pack("<I", int(value)), int(value)
+    if not isinstance(value, str) or not value.strip():
+        raise _error(
+            f"{label} must be a nonempty display name string.",
+            code,
+            field=label,
+        )
+    if "\x00" in value:
+        raise _error(
+            f"{label} must not contain NUL characters.",
+            code,
+            field=label,
+        )
+    try:
+        payload = value.encode("cp1252") + b"\x00"
+    except UnicodeEncodeError as exc:
+        raise _error(
+            f"{label} cannot be encoded as Windows-1252 text: {exc}",
+            code,
+            field=label,
+        ) from exc
+    if len(payload) > MAX_SUBRECORD_BYTES:
+        raise _error(
+            f"{label} is too long for a FULL subrecord.",
+            code,
+            field=label,
+        )
+    return payload, value
 
 
 def _apply_editor_id(
@@ -607,6 +668,199 @@ def _parse_template_spec(
     return plugin_ref, ref
 
 
+def _localized_template_subrecord_paths(
+    source_bytes: bytes,
+    *,
+    name: str,
+    record: _records.RawRecord,
+    subrecords: list[tuple[bytes, bytes]],
+) -> dict[bytes, tuple[str, ...]]:
+    """Return schema-localized string subrecords and paths for one record.
+
+    Opens the source plugin bytes in bethkit and decodes the record as a
+    localized plugin. Wire scalars with a schema string table identify the
+    localized string subrecords; their subrecord index maps back to the raw
+    source subrecord signature.
+    """
+    try:
+        import bethkit as bk
+    except Exception:
+        return {}
+    catalog = package = context = None
+    try:
+        with bk.Plugin.from_bytes(
+            source_bytes, bk.Game.SKYRIM_SE, name=name
+        ) as plugin:
+            bk_record = plugin.find_record(int(record.form_id))
+            if bk_record is None:
+                return {}
+            catalog = bk.SchemaCatalog.embedded()
+            package = catalog.package(bk.Game.SKYRIM_SE)
+            context = bk.SemanticContext(package)
+            snapshot = context.snapshot(bk_record, localized=True)
+            found: dict[bytes, list[str]] = {}
+
+            def walk(value: Any) -> None:
+                kind = getattr(value, "kind", None)
+                if kind == "struct":
+                    for child in getattr(value, "fields", ()) or ():
+                        walk(child.value)
+                    return
+                if kind == "array":
+                    for item in getattr(value, "items", ()) or ():
+                        walk(item)
+                    return
+                if getattr(value, "string_table", None) is None:
+                    return
+                address = getattr(value, "address", None)
+                index = getattr(address, "subrecord_index", None)
+                if (
+                    isinstance(index, bool)
+                    or not isinstance(index, int)
+                    or not 0 <= index < len(subrecords)
+                ):
+                    return
+                signature = subrecords[index][0]
+                paths = found.setdefault(signature, [])
+                for candidate in (
+                    str(getattr(address, "subrecord_path", "") or ""),
+                    str(getattr(value, "schema_path", "") or ""),
+                ):
+                    if candidate and candidate not in paths:
+                        paths.append(candidate)
+
+            for field in snapshot.fields:
+                walk(field.value)
+            return {
+                signature: tuple(paths)
+                for signature, paths in found.items()
+            }
+    except Exception:
+        return {}
+    finally:
+        for item in (context, package, catalog):
+            if item is not None:
+                try:
+                    item.close()
+                except Exception:
+                    pass
+
+
+def _filter_localized_template_subrecords(
+    template: dict[str, Any],
+    *,
+    target_plugin: _records.ParsedPlugin,
+) -> None:
+    """Drop localized string subrecords when cloning into a non-localized plugin."""
+    if not _is_localized_plugin(template["sourcePlugin"]):
+        return
+    if _is_localized_plugin(target_plugin):
+        return
+    subrecords = list(template.get("subrecords") or [])
+    localized = _localized_template_subrecord_paths(
+        template["sourceBytes"],
+        name=template["sourceName"],
+        record=template["record"],
+        subrecords=subrecords,
+    )
+    if not localized:
+        return
+    present = {signature for signature, _payload in subrecords}
+    drop = {signature for signature in localized if signature in present}
+    if not drop:
+        return
+    filtered: list[tuple[bytes, bytes]] = []
+    dropped_order: list[str] = []
+    for signature, payload in subrecords:
+        if signature in drop:
+            signature_text = signature.decode("ascii", "replace").upper()
+            if signature_text not in dropped_order:
+                dropped_order.append(signature_text)
+            continue
+        filtered.append((signature, payload))
+    if not dropped_order:
+        return
+    template["subrecords"] = filtered
+    template["localizedSubrecordPaths"] = {
+        signature.decode("ascii", "replace").upper(): list(paths)
+        for signature, paths in localized.items()
+        if signature in drop
+    }
+    template["droppedLocalizedSubrecords"] = dropped_order
+    brief = template.get("brief")
+    if isinstance(brief, dict):
+        brief["droppedLocalizedSubrecords"] = list(dropped_order)
+
+
+def _rewrite_dropped_localized_operations(
+    operations: list[dict[str, Any]],
+    template: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Turn schema set operations on dropped localized fields into inserts."""
+    if not template or not template.get("droppedLocalizedSubrecords"):
+        return operations
+    path_map = template.get("localizedSubrecordPaths")
+    if not isinstance(path_map, dict):
+        return operations
+    dropped_paths = [
+        str(path)
+        for paths in path_map.values()
+        if isinstance(paths, (list, tuple))
+        for path in paths
+        if str(path)
+    ]
+    if not dropped_paths:
+        return operations
+    rewritten: list[dict[str, Any]] = []
+    for item in operations:
+        if not isinstance(item, dict):
+            rewritten.append(item)
+            continue
+        op_value = item.get("op", item.get("operation"))
+        if not isinstance(op_value, str) or op_value.strip().lower() != "set":
+            rewritten.append(item)
+            continue
+        raw_spec = item.get("raw") if isinstance(item.get("raw"), dict) else None
+        path_key = None
+        target = item
+        nested_key = (
+            next((key for key in _field_edit.PATH_KEYS if key in raw_spec), None)
+            if raw_spec is not None
+            else None
+        )
+        top_key = next((key for key in _field_edit.PATH_KEYS if key in item), None)
+        if nested_key is not None and top_key is None:
+            path_key = nested_key
+            target = raw_spec
+        elif top_key is not None:
+            path_key = top_key
+        if path_key is None:
+            rewritten.append(item)
+            continue
+        path_value = target.get(path_key)
+        if not isinstance(path_value, str):
+            rewritten.append(item)
+            continue
+        path = path_value.strip()
+        if not any(
+            path == dropped or path.startswith(dropped + "/")
+            for dropped in dropped_paths
+        ):
+            rewritten.append(item)
+            continue
+        cloned = copy.deepcopy(item)
+        if target is raw_spec and isinstance(cloned.get("raw"), dict):
+            clone_target = cloned["raw"]
+        else:
+            clone_target = cloned
+        op_key = "op" if "op" in clone_target or "operation" not in clone_target else "operation"
+        clone_target[op_key] = "insert"
+        if "occurrence" in clone_target:
+            clone_target["occurrence"] = 0
+        rewritten.append(cloned)
+    return rewritten
+
+
 def _load_template(
     template: Any,
     template_plugin: Any,
@@ -668,7 +922,7 @@ def _load_template(
     schema_map = _records._schema_formids_for_records(
         source_bytes, name=source_name, wanted={key}
     ).get(key)
-    return {
+    template = {
         "sourceName": source_name,
         "sourceBytes": source_bytes,
         "sourcePlugin": source_plugin,
@@ -683,6 +937,10 @@ def _load_template(
             "compressed": source_record.compressed,
         },
     }
+    _filter_localized_template_subrecords(
+        template, target_plugin=base_plugin
+    )
+    return template
 
 
 def _check_template_slots(
@@ -992,6 +1250,9 @@ def create_record(
         final_signature = final_signature_text.encode("ascii")
         final_flags = _normalize_flags(flags, default_flags)
         final_form_version = _normalize_form_version(form_version, default_version)
+        effective_field_operations = _rewrite_dropped_localized_operations(
+            field_operations, template_info
+        )
 
         final_masters = list(base_masters)
         for extra_master in extra_masters:
@@ -1127,7 +1388,7 @@ def create_record(
                         target_name=target_name,
                         raw_form_id=new_raw_form_id,
                         masters=final_masters,
-                        operations=field_operations,
+                        operations=effective_field_operations,
                         lookup=resolve_form_id,
                         symbol_resolver=symbol_resolver,
                         ensure_master=_need_master_callback,
@@ -1244,7 +1505,7 @@ def create_record(
             "symbol": clean_symbol,
             "source": record_info["source"],
             "template": _read_template_brief(template_info),
-            "fields": _field_edit._json_safe_operations(field_operations),
+            "fields": _field_edit._json_safe_operations(effective_field_operations),
             "addedMasters": added_masters,
         }
         report = {

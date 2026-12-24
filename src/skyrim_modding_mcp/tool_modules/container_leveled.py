@@ -31,6 +31,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         template: str | int | dict[str, Any] | None = None,
         template_plugin: str | None = None,
         editor_id: str | None = None,
+        name: str | int | None = None,
         items: list[Any] | None = None,
         count: int | None = None,
         weight: float | None = None,
@@ -47,7 +48,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
 
         target is a workspace-relative or absolute .esp, .esm, or .esl plugin. Official master targets are refused unless allow_official_master=True.
         template optionally clones an existing CONT record by EditorID, FormID, "Plugin.esp:record" string, or object with plugin and record/formId/editorId. template_plugin selects the plugin that contains the template record. The template must resolve to a CONT record. Template creation copies the template model, item data, flags, and other subrecords before supplied item, count, weight, and flag overrides are applied.
-        editor_id sets the Editor ID. form_id requests one explicit local FormID; otherwise the allocator picks an unused local ID.
+        editor_id sets the Editor ID. name sets the FULL display name as inline text for a non-localized plugin or as a 32-bit string table ID for a localized plugin. form_id requests one explicit local FormID; otherwise the allocator picks an unused local ID.
         items is an ordered list of item entries. Each entry is an item reference string, integer FormID, or object with item/reference/formId/editorId, optional count (default 1), and optional extra data: owner, global, requiredRank, and condition. Without a template, items defaults to an empty list.
         count sets the COCT count. It defaults to the number of supplied items. weight sets the DATA weight; with a template it defaults to the template weight, otherwise 0.0. flags or template_flags sets DATA flags from an integer, flag names such as respawns, show_owner, or allow_sounds_when_animation, a list of names, or a name map; with a template it defaults to the template flags.
         Item and extra data references resolve through the target plugin, the active index lookup rules, and plan symbols. A missing reference returns a structured error before any plan is created or target file is written.
@@ -63,6 +64,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
                     template=template,
                     template_plugin=template_plugin,
                     editor_id=editor_id,
+                    name=name,
                     items=items,
                     count=count,
                     weight=weight,

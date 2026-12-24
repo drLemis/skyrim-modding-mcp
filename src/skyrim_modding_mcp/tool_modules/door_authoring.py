@@ -25,6 +25,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         ctx: Context[AppContext],
         target: str,
         editor_id: str | None = None,
+        name: str | int | None = None,
         template: Any = None,
         template_plugin: str | None = None,
         subrecords: list[Any] | None = None,
@@ -63,7 +64,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         """Plan or create a DOOR base record and optionally place a linked load-door pair.
 
         target is a workspace-relative or absolute .esp, .esm, or .esl plugin. Official master targets are refused unless allow_official_master=True.
-        template clones an existing DOOR record from the target plugin, template_plugin, or the active index; template_plugin names the source plugin. subrecords builds the DOOR record from raw subrecord specs when template is omitted. A DOOR base needs an Editor ID (editor_id or EDID) and a nonempty model (MODL/MODS) or display name (FULL). fields and operations apply extra record edits.
+        template clones an existing DOOR record from the target plugin, template_plugin, or the active index; template_plugin names the source plugin. subrecords builds the DOOR record from raw subrecord specs when template is omitted. A DOOR base needs an Editor ID (editor_id or EDID) and a nonempty model (MODL/MODS) or display name (FULL). name sets the FULL display name as inline text for a non-localized plugin or as a 32-bit string table ID for a localized plugin. fields and operations apply extra record edits.
         symbol defines a plan symbol for the DOOR base record. form_id requests an explicit local FormID; otherwise the allocator picks an unused local ID and respects light plugin 0x800-0xFFF limits. masters lists extra master plugin names.
         exterior and interior are optional door-reference objects or flat exterior_*/interior_* arguments. Each accepts cell (EditorID, FormID, plugin:FormID, or plan symbol), position as an x/y/z object or three-number list, optional rotation, optional destination_position and destination_rotation, persistent (default true), editor_id, form_id, symbol, and scale. Omitting a side's destination transform defaults it to the other side's position and rotation. Supplying only one side fails.
         Each side creates a REFR record with NAME set to the new DOOR base, DATA holding position and rotation, XSCL scale, and a 28-byte XTEL payload whose destination is the opposite door reference FormID with its destination position and rotation. Persistent references set flags 0x400 and go into the type 8 cell children group; temporary references use the type 9 group.
@@ -79,6 +80,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
                 lambda: editing.create_door(
                     target,
                     editor_id=editor_id,
+                    name=name,
                     template=template,
                     template_plugin=template_plugin,
                     subrecords=subrecords,
