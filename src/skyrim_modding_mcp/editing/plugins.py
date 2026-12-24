@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import struct
 import tempfile
 from pathlib import Path
@@ -549,11 +551,82 @@ def create_plugin(
     return result
 
 
-def _collect_string_tables(source: Path) -> tuple[Path | None, list[Path]]:
+def _manifest_for_source(source: Path) -> dict[str, Any] | None:
+    manifest_path = source.parent / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PluginError(
+            f"Could not read bundle manifest {manifest_path}: {exc}",
+            code="invalid_bundle",
+            manifestPath=str(manifest_path),
+        ) from exc
+    if not isinstance(raw, dict):
+        raise PluginError(
+            f"Bundle manifest is not an object: {manifest_path}",
+            code="invalid_bundle",
+            manifestPath=str(manifest_path),
+        )
+    listed_plugin = raw.get("plugin")
+    if isinstance(listed_plugin, str) and listed_plugin.lower() != source.name.lower():
+        # Shared workspace folders can contain one manifest for another plugin.
+        return None
+    try:
+        from .strings import read_bundle_manifest
+    except Exception as exc:
+        raise PluginError(
+            f"String bundle support is unavailable: {exc}",
+            code="invalid_bundle",
+            manifestPath=str(manifest_path),
+        ) from exc
+    try:
+        return read_bundle_manifest(
+            source.parent,
+            expected_plugin=source.name,
+            require_match=True,
+        )
+    except EditingError as exc:
+        details = dict(getattr(exc, "details", {}))
+        details.setdefault("manifestPath", str(manifest_path))
+        raise PluginError(
+            f"Invalid bundle manifest {manifest_path}: {exc}",
+            code=getattr(exc, "code", "invalid_bundle"),
+            **details,
+        ) from exc
+
+
+def _collect_string_tables(
+    source: Path,
+    *,
+    localized: bool = False,
+) -> tuple[Path | None, list[Path], dict[str, Any] | None]:
     strings_dir = source.parent / "Strings"
+    manifest = _manifest_for_source(source)
+    manifest_info: dict[str, Any] | None = None
+    if manifest is not None:
+        manifest_info = {
+            "path": manifest["manifestPath"],
+            "plugin": manifest["plugin"],
+            "language": manifest["language"],
+            "sha256": manifest["manifestSha256"],
+            "verified": True,
+            "files": [entry["path"] for entry in manifest["files"]],
+        }
+        files: list[Path] = []
+        for entry in manifest["files"]:
+            rel = entry["path"]
+            if rel.casefold() == source.name.casefold():
+                continue
+            candidate = source.parent / rel
+            if candidate.suffix.lower() in STRING_TABLE_SUFFIXES:
+                files.append(candidate)
+        files.sort(key=lambda item: item.name.lower())
+        return strings_dir if strings_dir.is_dir() else None, files, manifest_info
+
     if not strings_dir.is_dir():
-        return None, []
-    files: list[Path] = []
+        return None, [], None
     try:
         children = sorted(strings_dir.iterdir(), key=lambda item: item.name.lower())
     except OSError as exc:
@@ -562,10 +635,114 @@ def _collect_string_tables(source: Path) -> tuple[Path | None, list[Path]]:
             code="invalid_strings",
             stringsDir=str(strings_dir),
         ) from exc
+    pattern = re.compile(
+        rf"^{re.escape(source.stem)}_([A-Za-z0-9_-]+)\.(strings|dlstrings|ilstrings)$",
+        re.IGNORECASE,
+    )
+    files = []
     for child in children:
-        if child.is_file() and child.suffix.lower() in STRING_TABLE_SUFFIXES:
-            files.append(child)
-    return strings_dir, files
+        if not child.is_file() or child.suffix.lower() not in STRING_TABLE_SUFFIXES:
+            continue
+        if pattern.match(child.name) is None:
+            continue
+        files.append(child)
+    return strings_dir, files, None
+
+
+def _validate_localized_tables(
+    source: Path,
+    string_files: list[Path],
+    manifest_info: dict[str, Any] | None,
+) -> dict[str, Any]:
+    import bethkit as bk
+
+    pattern = re.compile(
+        rf"^{re.escape(source.stem)}_([A-Za-z0-9_-]+)\.(strings|dlstrings|ilstrings)$",
+        re.IGNORECASE,
+    )
+    tokens: list[str] = []
+    for table in string_files:
+        match = pattern.match(table.name)
+        if match is None:
+            raise PluginError(
+                f"String table name does not match plugin {source.name}: {table.name}",
+                code="invalid_strings",
+                sourcePath=str(source),
+                tablePath=str(table),
+            )
+        token = match.group(1)
+        if token.casefold() not in {item.casefold() for item in tokens}:
+            tokens.append(token)
+    manifest_language = (
+        str(manifest_info.get("language")) if manifest_info else None
+    )
+    selected_token = tokens[0] if tokens else None
+    if manifest_language and selected_token is not None:
+        for token in tokens:
+            if token.casefold() == manifest_language.casefold():
+                selected_token = token
+                break
+        else:
+            raise PluginError(
+                f"Bundle manifest language {manifest_language!r} does not match the "
+                f"string tables for {source.name}.",
+                code="invalid_bundle",
+                sourcePath=str(source),
+                language=manifest_language,
+                tables=[item.name for item in string_files],
+            )
+    catalog = None
+    package = None
+    context = None
+    tables = None
+    checked = 0
+    try:
+        catalog = bk.SchemaCatalog.embedded()
+        package = catalog.package(bk.Game.SKYRIM_SE)
+        context = bk.SemanticContext(package)
+        with bk.Plugin.open(source, bk.Game.SKYRIM_SE) as plugin:
+            if selected_token is not None:
+                tables = bk.LocalizationSet.open(source, selected_token)
+            else:
+                tables = bk.LocalizationSet.new()
+            for _ref in bk.iter_strings(plugin, context, tables):
+                checked += 1
+    except Exception as exc:
+        message = " ".join(str(exc).split())[:320]
+        code = (
+            "missing_string_tables"
+            if type(exc).__name__ == "StringTableError"
+            else "invalid_strings"
+        )
+        raise PluginError(
+            f"Could not validate string tables for {source.name}: {message}",
+            code=code,
+            sourcePath=str(source),
+            language=selected_token,
+            expectedTables=[
+                f"Strings/{source.stem}_<language>.{extension}"
+                for extension in ("STRINGS", "DLSTRINGS", "ILSTRINGS")
+            ],
+            tables=[item.name for item in string_files],
+        ) from exc
+    finally:
+        for item in (tables, context, package, catalog):
+            if item is not None:
+                try:
+                    item.close()
+                except Exception:
+                    pass
+    return {
+        "ok": True,
+        "language": (
+            manifest_language.lower()
+            if manifest_language
+            else (selected_token.lower() if selected_token else None)
+        ),
+        "tableLanguageToken": selected_token,
+        "tables": [item.name for item in string_files],
+        "checkedReferences": checked,
+    }
 
 
 def install_plugin(
@@ -688,7 +865,14 @@ def install_plugin(
                 existingSha256=existing_stamp.get("sha256"),
             )
 
-        strings_dir, string_files = _collect_string_tables(source)
+        strings_dir, string_files, manifest_info = _collect_string_tables(
+            source, localized=bool(info["localized"])
+        )
+        table_validation: dict[str, Any] | None = None
+        if info["localized"]:
+            table_validation = _validate_localized_tables(
+                source, string_files, manifest_info
+            )
         string_targets: list[tuple[Path, Path, bytes]] = []
         string_conflicts: list[str] = []
         strings_dest = data_path / "Strings"
@@ -756,6 +940,7 @@ def install_plugin(
             kind=kind_key,
             sha256=new_stamp["sha256"] if new_stamp else None,
             strings=len(string_targets),
+            localized=bool(info["localized"]),
         )
 
         index_refresh: dict[str, Any] | None = None
@@ -796,6 +981,26 @@ def install_plugin(
                     for _, destination, _ in string_targets
                 ],
                 "backupIds": string_backups,
+                "language": (
+                    table_validation.get("language")
+                    if table_validation is not None
+                    else (
+                        str(manifest_info.get("language")).lower()
+                        if manifest_info and manifest_info.get("language")
+                        else None
+                    )
+                ),
+                "validation": table_validation,
+            },
+            "bundle": {
+                "manifest": manifest_info,
+                "verified": bool(manifest_info) if manifest_info else False,
+                "localized": bool(info["localized"]),
+                "language": (
+                    table_validation.get("language")
+                    if table_validation is not None
+                    else None
+                ),
             },
             "targetStamp": new_stamp,
             "validation": validation,

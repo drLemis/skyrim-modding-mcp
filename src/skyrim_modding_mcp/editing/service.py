@@ -394,6 +394,13 @@ def apply_plan(
                 expectedStamp=expected,
                 currentStamp=current,
             )
+        try:
+            from . import strings as _strings
+        except Exception:
+            _strings = None  # type: ignore[assignment]
+        bundle_plan = bool(_strings is not None and _strings.has_bundle_plan(plan))
+        if bundle_plan and not force:
+            _strings.check_plan_bundle_stamps(plan, force=force)
         draft = read_draft(plan)
         try:
             from .new_records import resolve_plan_for_apply
@@ -410,6 +417,14 @@ def apply_plan(
         temp_path: Path | None = _write_temp_file(target, draft)
         try:
             validation = run_validators(temp_path, target_path=target, plan=plan)
+            if bundle_plan and validation["ok"]:
+                bundle_validation = _strings.validate_plan_bundle(plan, draft)
+                if not bundle_validation["ok"]:
+                    combined_findings = list(validation.get("findings") or [])
+                    combined_findings.extend(bundle_validation.get("findings") or [])
+                    from .validation import validation_result as _validation_result
+
+                    validation = _validation_result(combined_findings)
             plan["validation"] = validation
             if not validation["ok"]:
                 plan["updatedAt"] = utc_now()
@@ -436,22 +451,47 @@ def apply_plan(
                     expectedStamp=expected,
                     currentStamp=current,
                 )
+            if bundle_plan and not force:
+                _strings.check_plan_bundle_stamps(plan, force=force)
             backup = None
-            if current is not None:
-                backup = create_backup(
-                    target,
+            publication = None
+            if bundle_plan:
+                publication = _strings.publish_plan_bundle(
+                    plan,
+                    draft,
                     home=home,
-                    plan_id=plan_id,
-                    kind="pre-apply",
+                    workspace=workspace,
                 )
-            os.replace(temp_path, target)
-            temp_path = None
-            new_stamp = file_stamp(target)
+                backup = publication.get("backup")
+                new_stamp = publication["targetStamp"]
+                _unlink_quiet(temp_path)
+                temp_path = None
+            else:
+                if current is not None:
+                    backup = create_backup(
+                        target,
+                        home=home,
+                        plan_id=plan_id,
+                        kind="pre-apply",
+                    )
+                os.replace(temp_path, target)
+                temp_path = None
+                new_stamp = file_stamp(target)
             if backup is not None:
                 backup = save_backup_meta(
                     {**backup, "appliedStamp": new_stamp},
                     home=home,
                 )
+                if publication is not None:
+                    publication["backup"] = backup
+            if publication is not None:
+                metadata = plan.setdefault("metadata", {})
+                string_edit = metadata.get("stringEdit")
+                if isinstance(string_edit, dict):
+                    bundle_info = string_edit.get("bundle")
+                    if isinstance(bundle_info, dict):
+                        bundle_info["published"] = publication.get("bundle")
+                    string_edit["appliedBackups"] = publication.get("backups") or []
             now = utc_now()
             plan["status"] = "applied"
             plan["appliedAt"] = now
@@ -460,15 +500,24 @@ def apply_plan(
             plan["backupId"] = backup["backupId"] if backup else None
             plan.pop("lastError", None)
             saved = save_plan(plan, home=home)
-            record_history_event(
-                "plan_applied",
-                home=home,
-                planId=plan_id,
-                targetPath=str(target),
-                backupId=backup["backupId"] if backup else None,
-                sha256=new_stamp["sha256"] if new_stamp else None,
+            history_fields: dict[str, Any] = {
+                "planId": plan_id,
+                "targetPath": str(target),
+                "backupId": backup["backupId"] if backup else None,
+                "sha256": new_stamp["sha256"] if new_stamp else None,
+            }
+            if publication is not None:
+                history_fields["bundleDir"] = publication["bundle"].get("outputDir")
+                history_fields["stringBackups"] = len(
+                    publication.get("stringBackups") or []
+                )
+            record_history_event("plan_applied", home=home, **history_fields)
+            extra: dict[str, Any] = {}
+            if publication is not None:
+                extra["bundle"] = publication["bundle"]
+            return plan_payload(
+                saved, backup=backup, targetStamp=new_stamp, **extra
             )
-            return plan_payload(saved, backup=backup, targetStamp=new_stamp)
         finally:
             _unlink_quiet(temp_path)
 
