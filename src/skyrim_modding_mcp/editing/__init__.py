@@ -103,6 +103,12 @@ from .worldspaces import (
     create_worldspace,
     worldspace_create,
 )
+from .reference_place import (
+    ReferencePlaceError,
+    build_reference_subrecords,
+    place_reference,
+    reference_place,
+)
 from .vmad_edit import (
     SUPPORTED_OPERATIONS as VMAD_OPERATIONS,
     VmadEditError,
@@ -164,11 +170,13 @@ __all__ = [
     "RawRecord",
     "ValidationFailedError",
     "CellCreateError",
+    "ReferencePlaceError",
     "WorldspaceCreateError",
     "allocate_local_form_id",
     "append_plan_step",
     "apply_plan",
     "build_cell_subrecords",
+    "build_reference_subrecords",
     "build_worldspace_subrecords",
     "cell_create",
     "create_cell",
@@ -183,6 +191,7 @@ __all__ = [
     "override_record",
     "parse_plugin_bytes",
     "parse_subrecords",
+    "place_reference",
     "record_create",
     "record_delete",
     "record_edit",
@@ -219,6 +228,7 @@ __all__ = [
     "preview_plan",
     "read_bundle_manifest",
     "record_edit",
+    "reference_place",
     "register_preview_helper",
     "register_validator",
     "resolve_target_path",
