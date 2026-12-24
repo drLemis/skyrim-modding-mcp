@@ -212,8 +212,8 @@ def test_inline_string_edit_previews_and_applies_expected_text(
 def test_localized_edit_allocates_fresh_id_and_keeps_shared_old_id(
     home: Path, workspace: Path, tmp_path: Path
 ) -> None:
-    plugin_path = _write_localized_fixture(workspace)
-    source_table = workspace / "Strings" / "Loc_ENGLISH.STRINGS"
+    plugin_path = _write_localized_fixture(workspace, uppercase=False)
+    source_table = workspace / "Strings" / "Loc_english.STRINGS"
     before_plugin = plugin_path.read_bytes()
     before_table = source_table.read_bytes()
 
