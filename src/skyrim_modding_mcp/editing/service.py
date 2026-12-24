@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .errors import (
     EditingError,
@@ -219,6 +219,106 @@ def set_validation(
     return update_plan(plan_id, validation=findings, home=home)
 
 
+def load_pending_plan(
+    plan_id: str,
+    *,
+    target_path: str | Path | None = None,
+    home: str | Path | None = None,
+    workspace: str | Path | None = None,
+) -> dict[str, Any]:
+    """Load a pending plan and optionally verify that it targets one file."""
+    plan = load_plan_raw(plan_id, home=home)
+    status = plan.get("status")
+    if status != "pending":
+        raise PlanStateError(
+            f"Plan {plan_id} is {status}, not pending.",
+            planId=plan_id,
+            status=status,
+        )
+    if target_path is not None:
+        expected = resolve_target_path(target_path, workspace=workspace)
+        actual = Path(plan.get("targetPath") or "").resolve()
+        if actual != expected:
+            raise PlanStateError(
+                f"Plan {plan_id} targets a different plugin: {actual}",
+                planId=plan_id,
+                targetPath=str(expected),
+                planTargetPath=str(actual),
+            )
+    return plan
+
+
+def append_plan_step(
+    plan_id: str,
+    *,
+    target_path: str | Path,
+    draft_bytes: bytes | bytearray,
+    operations: list[dict[str, Any]],
+    masters: list[str],
+    form_id_allocations: list[Any] | None = None,
+    symbolic_references: list[Any] | None = None,
+    metadata: dict[str, Any] | None = None,
+    extra_findings: list[dict[str, Any]] | None = None,
+    preview_update: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    home: str | Path | None = None,
+    workspace: str | Path | None = None,
+    apply: bool = False,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Add one composed step to a pending plan and refresh preview/validation.
+
+    The draft is replaced with draft_bytes and all plan metadata is saved. The
+    preview_update callback receives the preview and combined validation so it
+    can attach tool-specific summaries before the plan is stored.
+    """
+    with EDIT_LOCK:
+        plan = load_pending_plan(
+            plan_id, target_path=target_path, home=home, workspace=workspace
+        )
+        target = resolve_target_path(target_path, workspace=workspace)
+        before = _read_target_bytes(target)
+        draft = bytes(draft_bytes)
+        plan["operations"] = list(operations or [])
+        plan["masters"] = list(masters or [])
+        plan["formIdAllocations"] = list(form_id_allocations or [])
+        plan["symbolicReferences"] = list(symbolic_references or [])
+        plan["metadata"] = dict(metadata or {})
+        write_draft(plan, draft)
+        plan["preview"] = build_preview(target, before, draft, plan=plan)
+        base_validation = validate_draft_bytes(target, draft, plan=plan)
+        if extra_findings:
+            base_items = list(base_validation.get("findings") or [])
+            combined_validation = validation_result(base_items + list(extra_findings))
+        else:
+            combined_validation = base_validation
+        plan["validation"] = combined_validation
+        plan["preview"]["validation"] = combined_validation
+        if preview_update is not None:
+            preview_update(plan["preview"], combined_validation)
+        plan["updatedAt"] = utc_now()
+        saved = save_plan(plan, home=home)
+        record_history_event(
+            "plan_staged",
+            home=home,
+            planId=plan_id,
+            targetPath=plan.get("targetPath"),
+        )
+        if apply:
+            applied = apply_plan(
+                plan_id,
+                home=home,
+                workspace=workspace,
+                force=force,
+            )
+            try:
+                update_plan(plan_id, validation=combined_validation, home=home)
+            except Exception:
+                pass
+            applied["validation"] = combined_validation
+            return applied
+        return plan_payload(saved)
+
+
 def stage_draft(
     plan_id: str,
     draft: bytes | bytearray,
@@ -295,6 +395,18 @@ def apply_plan(
                 currentStamp=current,
             )
         draft = read_draft(plan)
+        try:
+            from .new_records import resolve_plan_for_apply
+        except Exception:
+            resolve_plan_for_apply = None  # type: ignore[assignment]
+        if resolve_plan_for_apply is not None:
+            draft = resolve_plan_for_apply(
+                plan,
+                draft,
+                target_path=target,
+                home=home,
+                workspace=workspace,
+            )
         temp_path: Path | None = _write_temp_file(target, draft)
         try:
             validation = run_validators(temp_path, target_path=target, plan=plan)
@@ -591,11 +703,13 @@ def plan_target_bytes(plan_id: str, *, home: str | Path | None = None) -> bytes:
 
 
 __all__ = [
+    "append_plan_step",
     "apply_plan",
     "create_plan",
     "discard_plan",
     "edit_history",
     "history",
+    "load_pending_plan",
     "plan_target_bytes",
     "preview_plan",
     "set_preview",
