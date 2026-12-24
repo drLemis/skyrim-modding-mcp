@@ -28,10 +28,12 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
     def skyrim_container_create(
         ctx: Context[AppContext],
         target: str,
+        template: str | int | dict[str, Any] | None = None,
+        template_plugin: str | None = None,
         editor_id: str | None = None,
         items: list[Any] | None = None,
         count: int | None = None,
-        weight: float = 0.0,
+        weight: float | None = None,
         flags: int | str | list[str] | dict[str, bool] | None = None,
         template_flags: int | str | list[str] | dict[str, bool] | None = None,
         form_id: str | int | None = None,
@@ -44,19 +46,22 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         """Plan or create a new CONT container record in an existing plugin.
 
         target is a workspace-relative or absolute .esp, .esm, or .esl plugin. Official master targets are refused unless allow_official_master=True.
+        template optionally clones an existing CONT record by EditorID, FormID, "Plugin.esp:record" string, or object with plugin and record/formId/editorId. template_plugin selects the plugin that contains the template record. The template must resolve to a CONT record. Template creation copies the template model, item data, flags, and other subrecords before supplied item, count, weight, and flag overrides are applied.
         editor_id sets the Editor ID. form_id requests one explicit local FormID; otherwise the allocator picks an unused local ID.
-        items is an ordered list of item entries. Each entry is an item reference string, integer FormID, or object with item/reference/formId/editorId, optional count (default 1), and optional extra data: owner, global, requiredRank, and condition.
-        count sets the COCT count. It defaults to the number of items. weight sets the DATA weight. flags or template_flags sets DATA flags from an integer, flag names such as respawns, show_owner, or allow_sounds_when_animation, a list of names, or a name map.
+        items is an ordered list of item entries. Each entry is an item reference string, integer FormID, or object with item/reference/formId/editorId, optional count (default 1), and optional extra data: owner, global, requiredRank, and condition. Without a template, items defaults to an empty list.
+        count sets the COCT count. It defaults to the number of supplied items. weight sets the DATA weight; with a template it defaults to the template weight, otherwise 0.0. flags or template_flags sets DATA flags from an integer, flag names such as respawns, show_owner, or allow_sounds_when_animation, a list of names, or a name map; with a template it defaults to the template flags.
         Item and extra data references resolve through the target plugin, the active index lookup rules, and plan symbols. A missing reference returns a structured error before any plan is created or target file is written.
         symbol defines a plan symbol such as $loot for this record. Pass plan_id to add this record to an existing pending plan for the same plugin.
-        The default previews the new record, ordered items, counts, flags, validation findings, and schema warnings without writing. apply=true creates and applies the plan in one call.
-        Returns planId, status, targetPath, preview, validation, record identity, items, masters added, formIdAllocations, symbolicReferences, schemaWarnings, schemaFindings, and backupId after apply.
+        The default previews the new record, ordered items, counts, flags, template metadata, validation findings, and schema warnings without writing. apply=true creates and applies the plan in one call.
+        Returns planId, status, targetPath, preview, validation, source, template, record identity, items, masters added, formIdAllocations, symbolicReferences, schemaWarnings, schemaFindings, and backupId after apply.
         """
 
         def run(engine: Any) -> dict[str, Any]:
             return _guard(
                 lambda: editing.container_create(
                     target,
+                    template=template,
+                    template_plugin=template_plugin,
                     editor_id=editor_id,
                     items=items,
                     count=count,
@@ -134,11 +139,13 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
     def skyrim_leveled_list_create(
         ctx: Context[AppContext],
         target: str,
+        template: str | int | dict[str, Any] | None = None,
+        template_plugin: str | None = None,
         kind: str | None = None,
         signature: str | None = None,
         editor_id: str | None = None,
         entries: list[Any] | None = None,
-        chance_none: int = 0,
+        chance_none: int | None = None,
         count: int | None = None,
         flags: int | str | list[str] | dict[str, bool] | None = None,
         template_flags: int | str | list[str] | dict[str, bool] | None = None,
@@ -153,20 +160,23 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         """Plan or create a new LVLI, LVLN, or LVSP leveled list record.
 
         target is a workspace-relative or absolute .esp, .esm, or .esl plugin. Official master targets are refused unless allow_official_master=True.
-        Set kind or signature to LVLI for leveled items, LVLN for leveled NPCs, or LVSP for leveled spells. Aliases item, npc, and spell are also accepted.
+        template optionally clones an existing LVLI, LVLN, or LVSP record by EditorID, FormID, "Plugin.esp:record" string, or object with plugin and record/formId/editorId. template_plugin selects the plugin that contains the template record. The template must resolve to a leveled list record matching kind or signature, or its signature is inferred when kind and signature are omitted. Template creation copies the template header, chance none, flags, global, entries, and other subrecords before supplied entry and field overrides are applied.
+        Set kind or signature to LVLI for leveled items, LVLN for leveled NPCs, or LVSP for leveled spells. Aliases item, npc, and spell are also accepted. Raw creation without a template requires kind or signature.
         editor_id sets the Editor ID. form_id requests one explicit local FormID; otherwise the allocator picks an unused local ID.
-        entries is an ordered list of entries. Each entry is a reference string, integer FormID, or object with reference/item/npc/spell/formId/editorId, level (default 1), count (default 1), and, for LVLI and LVLN, optional extra data: owner, global, requiredRank, and condition.
-        chance_none sets Chance None from 0 to 100. count sets LLCT and defaults to the number of entries. flags or template_flags sets the template flags byte from an integer, flag names such as calculate_from_all_levels, calculate_each_item, use_all, special_loot, or use_all_spells, a list of names, or a name map. global_value sets the LVLG Global field for LVLI and LVLN.
+        entries is an ordered list of entries. Each entry is a reference string, integer FormID, or object with reference/item/npc/spell/formId/editorId, level (default 1), count (default 1), and, for LVLI and LVLN, optional extra data: owner, global, requiredRank, and condition. Without a template, entries defaults to an empty list.
+        chance_none sets Chance None from 0 to 100; with a template it defaults to the template value, otherwise 0. count sets LLCT and defaults to the number of supplied entries. flags or template_flags sets the template flags byte from an integer, flag names such as calculate_from_all_levels, calculate_each_item, use_all, special_loot, or use_all_spells, a list of names, or a name map; with a template it defaults to the template flags. global_value sets the LVLG Global field for LVLI and LVLN.
         References resolve through the target plugin, active index lookup rules, and plan symbols. A missing reference returns a structured error before any plan is created or target file is written.
         symbol defines a plan symbol for this record. Pass plan_id to add this record to an existing pending plan for the same plugin.
-        The default previews entries, count, chance, flags, global, validation findings, and schema warnings without writing. apply=true creates and applies the plan in one call.
-        Returns planId, status, targetPath, preview, validation, record identity, entries, kind, signature, masters added, formIdAllocations, symbolicReferences, schemaWarnings, schemaFindings, and backupId after apply.
+        The default previews entries, count, chance, flags, global, template metadata, validation findings, and schema warnings without writing. apply=true creates and applies the plan in one call.
+        Returns planId, status, targetPath, preview, validation, source, template, record identity, entries, kind, signature, masters added, formIdAllocations, symbolicReferences, schemaWarnings, schemaFindings, and backupId after apply.
         """
 
         def run(engine: Any) -> dict[str, Any]:
             return _guard(
                 lambda: editing.leveled_list_create(
                     target,
+                    template=template,
+                    template_plugin=template_plugin,
                     kind=kind,
                     signature=signature,
                     editor_id=editor_id,
