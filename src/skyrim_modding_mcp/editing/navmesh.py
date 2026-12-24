@@ -2314,7 +2314,7 @@ def _remap_existing_for_masters(
             for signature, payload in subrecords:
                 if signature == NVNM_SIGNATURE:
                     payload = _remap_nvnm_payload(payload, old_self, new_self)
-                elif signature == PNAM_SIGNATURE:
+                elif signature == ONAM_SIGNATURE:
                     payload = _remap_formid_array(payload, old_self, new_self)
                 updated.append((signature, payload))
             if updated != subrecords:
@@ -3631,14 +3631,14 @@ def create_navmesh(
         if base_objects_raw:
             subrecords.append(
                 (
-                    PNAM_SIGNATURE,
+                    ONAM_SIGNATURE,
                     b"".join(struct.pack("<I", int(raw)) for raw in base_objects_raw),
                 )
             )
         if normalized_preferred:
             subrecords.append(
                 (
-                    ONAM_SIGNATURE,
+                    PNAM_SIGNATURE,
                     struct.pack(f"<{len(normalized_preferred)}H", *normalized_preferred),
                 )
             )
@@ -4450,8 +4450,8 @@ def _parse_navm_components(
         "unknown": unknown,
         "nvnmPayload": nvnm_payload,
         "parsed": parsed,
-        "baseObjects": parse_formid_array(pnam_payload, "PNAM"),
-        "preferredConnectors": parse_word_array(onam_payload, "ONAM"),
+        "baseObjects": parse_formid_array(onam_payload, "ONAM"),
+        "preferredConnectors": parse_word_array(pnam_payload, "PNAM"),
         "nonConnectors": parse_word_array(nnam_payload, "NNAM"),
     }
 
@@ -5121,14 +5121,14 @@ def edit_navmesh(
         if final_base_objects:
             rebuilt_subrecords.append(
                 (
-                    PNAM_SIGNATURE,
+                    ONAM_SIGNATURE,
                     b"".join(struct.pack("<I", int(raw)) for raw in final_base_objects),
                 )
             )
         if final_preferred_connectors:
             rebuilt_subrecords.append(
                 (
-                    ONAM_SIGNATURE,
+                    PNAM_SIGNATURE,
                     struct.pack(f"<{len(final_preferred_connectors)}H", *final_preferred_connectors),
                 )
             )

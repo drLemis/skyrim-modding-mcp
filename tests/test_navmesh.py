@@ -359,8 +359,8 @@ def test_interior_navmesh_create_preview_apply_reopens_and_links_cell(
     subrecords = dict(_raw_subrecords(target, 0x01000801))
     assert set(subrecords) == {b"EDID", b"NVNM", b"PNAM", b"ONAM", b"NNAM"}
     assert subrecords[b"EDID"] == b"TestInteriorNavmesh\x00"
-    assert subrecords[b"PNAM"] == struct.pack("<I", 0x00012346)
-    assert subrecords[b"ONAM"] == struct.pack("<HH", 0, 1)
+    assert subrecords[b"ONAM"] == struct.pack("<I", 0x00012346)
+    assert subrecords[b"PNAM"] == struct.pack("<HH", 0, 1)
     assert subrecords[b"NNAM"] == struct.pack("<H", 2)
     nvnm = editing.parse_nvnm_payload(subrecords[b"NVNM"])
     assert nvnm["version"] == 12
