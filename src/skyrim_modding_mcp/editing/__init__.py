@@ -141,6 +141,13 @@ from .npcs import (
     create_npc,
     npc_create,
 )
+from .dialogue import (
+    DialogueAuthoringError,
+    create_dialogue,
+    dialogue_create,
+    dialogue_edit,
+    edit_dialogue,
+)
 from .vmad_edit import (
     SUPPORTED_OPERATIONS as VMAD_OPERATIONS,
     VmadEditError,
@@ -220,6 +227,7 @@ __all__ = [
     "package_create",
     "package_edit",
     "package_link",
+    "DialogueAuthoringError",
     "WorldspaceCreateError",
     "LandscapeError",
     "NavmeshError",
@@ -249,6 +257,10 @@ __all__ = [
     "cell_create",
     "create_cell",
     "create_npc",
+    "create_dialogue",
+    "dialogue_create",
+    "dialogue_edit",
+    "edit_dialogue",
     "copy_record_override",
     "container_create",
     "npc_create",
