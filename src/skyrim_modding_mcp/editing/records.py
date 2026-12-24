@@ -118,7 +118,12 @@ class ParsedPlugin:
 
 
 def parse_subrecords(blob: bytes) -> list[tuple[bytes, bytes]]:
-    """Parse a record payload into (signature, payload) subrecords."""
+    """Parse a record payload into (signature, payload) subrecords.
+
+    Handles extended subrecords: an ``XXXX`` header with a 4-byte payload
+    length followed by a size-zero header for the real signature and its
+    payload. bethkit writes this form automatically above 65535 bytes.
+    """
     result: list[tuple[bytes, bytes]] = []
     position = 0
     length = len(blob)
@@ -130,6 +135,30 @@ def parse_subrecords(blob: bytes) -> list[tuple[bytes, bytes]]:
             )
         signature = blob[position : position + 4]
         size = struct.unpack_from("<H", blob, position + 4)[0]
+        if signature == b"XXXX" and size == 4:
+            if position + 16 > length:
+                raise PluginError(
+                    "Truncated extended subrecord header in plugin record.",
+                    code="invalid_plugin",
+                )
+            extended_size = struct.unpack_from("<I", blob, position + 6)[0]
+            next_signature = bytes(blob[position + 10 : position + 14])
+            next_size = struct.unpack_from("<H", blob, position + 14)[0]
+            if next_size != 0:
+                raise PluginError(
+                    "Extended subrecord is missing a size-zero header.",
+                    code="invalid_plugin",
+                )
+            data_start = position + 16
+            end = data_start + extended_size
+            if end > length:
+                raise PluginError(
+                    "Extended subrecord size is larger than the record payload.",
+                    code="invalid_plugin",
+                )
+            result.append((next_signature, blob[data_start:end]))
+            position = end
+            continue
         end = position + 6 + size
         if end > length:
             raise PluginError(
