@@ -698,6 +698,25 @@ def _check_template_slots(
             else source_name
         )
         if origin.lower() == source_name.lower() and source_name.lower() != target_name.lower():
+            source_master_index = _records._master_index(final_masters, origin)
+            if source_master_index is not None:
+                if source_master_index == slot or not _records._record_may_reference_slot(
+                    record, slot, schema_formids=schema_map
+                ):
+                    continue
+                raise _error(
+                    "Template record may contain a FormID reference to a master slot that "
+                    "changes in the target plugin.",
+                    "incompatible_masters",
+                    reason="template_reference_slot_changes",
+                    source=source_name,
+                    target=target_name,
+                    sourceSlot=slot,
+                    slotOrigin=origin,
+                    targetSlot=source_master_index,
+                    signature=record.signature.decode("ascii", "replace"),
+                    formId=hex32(record.form_id),
+                )
             if _records._record_may_reference_slot(
                 record, slot, schema_formids=schema_map
             ):
