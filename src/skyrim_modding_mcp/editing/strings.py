@@ -636,6 +636,21 @@ def _discover_matching_source_tables(source: Path, language: str) -> list[Path]:
     return found
 
 
+def _table_language_token(
+    source: Path, language: str, tables: list[Path]
+) -> str:
+    """Return the actual filename language token for case-sensitive loading."""
+    pattern = re.compile(
+        rf"^{re.escape(source.stem)}_([A-Za-z0-9_-]+)\.(strings|dlstrings|ilstrings)$",
+        re.IGNORECASE,
+    )
+    for table in tables:
+        match = pattern.match(table.name)
+        if match is not None and match.group(1).casefold() == language.casefold():
+            return match.group(1)
+    return language
+
+
 def _resolve_output_dir(
     source: Path,
     output_dir: str | Path | None,
@@ -1160,7 +1175,12 @@ def string_edit(
                     record_identity = _record_summary(found, source.name)
                     if localized:
                         try:
-                            tables = bk_mod.LocalizationSet.open(source, clean_language)
+                            source_language = _table_language_token(
+                                source, clean_language, source_tables
+                            )
+                            tables = bk_mod.LocalizationSet.open(
+                                source, source_language
+                            )
                         except Exception as exc:
                             raise _error(
                                 f"Could not load string tables for {source.name} "
