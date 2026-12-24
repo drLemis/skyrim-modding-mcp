@@ -393,7 +393,9 @@ def authoring_env(
     scripts_dir = data_dir / "scripts"
     scripts_dir.mkdir()
     for script_name in SCRIPTS:
-        (scripts_dir / f"{script_name}.pex").write_bytes(_make_pex(script_name))
+        (scripts_dir / f"{script_name.lower()}.pex").write_bytes(
+            _make_pex(script_name)
+        )
 
     return {
         "tmp": tmp_path,
