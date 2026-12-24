@@ -311,6 +311,177 @@ def _check_target(
     return target_path
 
 
+def _wrap_authoring_error(
+    error_cls: type[AuthoringError], exc: EditingError
+) -> AuthoringError:
+    if isinstance(exc, error_cls):
+        return exc
+    return error_cls(exc.message, code=exc.code, **exc.details)
+
+
+def _load_template_info(
+    template: Any,
+    template_plugin: Any,
+    *,
+    target_name: str,
+    target_path: Path,
+    base_bytes: bytes,
+    base_plugin: _records.ParsedPlugin,
+    workspace: str | Path | None,
+    lookup_record: Callable[[Any], Any] | None,
+    error_cls: type[AuthoringError],
+) -> dict[str, Any] | None:
+    if template is None:
+        return None
+    try:
+        return _new_records._load_template(
+            template,
+            template_plugin,
+            target_name=target_name,
+            target_path=target_path,
+            base_bytes=base_bytes,
+            base_plugin=base_plugin,
+            workspace=workspace,
+            lookup_record=lookup_record,
+        )
+    except EditingError as exc:
+        raise _wrap_authoring_error(error_cls, exc) from exc
+
+
+def _template_plugin_masters(
+    template_info: dict[str, Any] | None, *, target_name: str
+) -> list[str]:
+    if template_info is None:
+        return []
+    if template_info["sourceName"].lower() == target_name.lower():
+        return []
+    return list(template_info["sourcePlugin"].masters)
+
+
+def _template_brief(template_info: dict[str, Any] | None) -> dict[str, Any] | None:
+    return _new_records._read_template_brief(template_info)
+
+
+def _check_template_preserved(
+    template_info: dict[str, Any],
+    preserved_subrecords: list[tuple[bytes, bytes]],
+    *,
+    final_masters: list[str],
+    target_name: str,
+    error_cls: type[AuthoringError],
+) -> None:
+    """Validate template FormID slots after dropped template fields are removed."""
+    try:
+        _new_records._check_template_slots(
+            template_info,
+            final_masters=final_masters,
+            target_name=target_name,
+        )
+        return
+    except EditingError as original:
+        record = template_info["record"]
+        source_plugin = template_info["sourcePlugin"]
+        source_name = template_info["sourceName"]
+        try:
+            synthetic_record = _records.RawRecord(
+                signature=record.signature,
+                flags=int(record.flags) & ~COMPRESSED_FLAG,
+                form_id=record.form_id,
+                header_tail=bytes(record.header_tail),
+                data=_new_records._build_record_payload(list(preserved_subrecords)),
+            )
+            synthetic_plugin = _records.ParsedPlugin(
+                header_attrs=bytes(source_plugin.header_attrs),
+                subrecords=list(source_plugin.subrecords),
+                children=[
+                    _records.RawGroup(
+                        label=record.signature,
+                        group_type=0,
+                        rest=b"\x00" * 8,
+                        children=[synthetic_record],
+                    )
+                ],
+                masters=list(source_plugin.masters),
+                name=source_name,
+            )
+            _records._set_num_records(synthetic_plugin)
+            key = (synthetic_record.signature, synthetic_record.form_id)
+            schema_map = _records._schema_formids_for_records(
+                synthetic_plugin.to_bytes(),
+                name=source_name,
+                wanted={key},
+            )
+            check_info = dict(template_info)
+            check_info["record"] = synthetic_record
+            check_info["schemaFormIds"] = schema_map.get(key)
+            _new_records._check_template_slots(
+                check_info,
+                final_masters=final_masters,
+                target_name=target_name,
+            )
+        except Exception:
+            raise _wrap_authoring_error(error_cls, original) from original
+
+
+def _validate_container_template(
+    template: Any,
+    template_info: dict[str, Any],
+    *,
+    error_cls: type[AuthoringError],
+) -> None:
+    record = template_info["record"]
+    source_signature = record.signature.decode("ascii", "replace")
+    if record.signature != CONTAINER_SIGNATURE.encode("ascii"):
+        raise _error(
+            error_cls,
+            f"Container template {template!r} resolves to {source_signature}, "
+            "expected CONT.",
+            "invalid_template_signature",
+            template=template,
+            signature=source_signature,
+            expected=[CONTAINER_SIGNATURE],
+            source=template_info["sourceName"],
+            sourceFormId=hex32(record.form_id),
+        )
+
+
+def _validate_leveled_template(
+    template: Any,
+    template_info: dict[str, Any],
+    *,
+    requested_signature: str | None,
+    error_cls: type[AuthoringError],
+) -> str:
+    record = template_info["record"]
+    source_signature = record.signature.decode("ascii", "replace")
+    if source_signature not in LEVELED_SIGNATURES:
+        raise _error(
+            error_cls,
+            f"Leveled list template {template!r} resolves to {source_signature}, "
+            "expected LVLI, LVLN, or LVSP.",
+            "invalid_template_signature",
+            template=template,
+            signature=source_signature,
+            expected=list(LEVELED_SIGNATURES),
+            source=template_info["sourceName"],
+            sourceFormId=hex32(record.form_id),
+        )
+    if requested_signature is not None and source_signature != requested_signature:
+        raise _error(
+            error_cls,
+            f"Leveled list template {template!r} resolves to {source_signature}, "
+            f"not requested {requested_signature}.",
+            "invalid_template_signature",
+            template=template,
+            signature=source_signature,
+            requestedSignature=requested_signature,
+            expected=[requested_signature],
+            source=template_info["sourceName"],
+            sourceFormId=hex32(record.form_id),
+        )
+    return source_signature
+
+
 def _masters_of(draft_bytes: bytes, target_name: str) -> list[str]:
     parsed = _records.parse_plugin_bytes(draft_bytes, name=target_name)
     return list(parsed.masters)
@@ -328,11 +499,22 @@ class _AuthoringResolver:
         symbolic_refs: list[Any],
         lookup: Callable[[Any], Any] | None,
         error_cls: type[AuthoringError],
+        template_masters: list[str] | None = None,
     ) -> None:
         self.draft_bytes = draft_bytes
         self.target_name = target_name
         self.target_key = plugin_key(target_name)
         self.base_masters = list(base_masters)
+        self.template_masters: list[str] = []
+        for master in template_masters or []:
+            text = str(master).strip()
+            if not text or plugin_key(text) == self.target_key:
+                continue
+            if _records._master_index(self.base_masters, text) is not None:
+                continue
+            if _records._master_index(self.template_masters, text) is not None:
+                continue
+            self.template_masters.append(text)
         self.symbolic_refs = list(symbolic_refs)
         self.lookup = lookup
         self.error_cls = error_cls
@@ -341,8 +523,10 @@ class _AuthoringResolver:
         self.local_by_editor: dict[str, list[dict[str, Any]]] = {}
         self.origins_seen: list[str] = []
         self.usage_list: list[dict[str, Any]] = []
-        self.final_masters: list[str] = list(base_masters)
-        self.added_masters: list[str] = []
+        self.final_masters: list[str] = list(base_masters) + list(
+            self.template_masters
+        )
+        self.added_masters: list[str] = list(self.template_masters)
         self._load_local_records()
 
     def _fail(self, message: str, code: str = "reference_not_found", **details: Any) -> None:
@@ -589,7 +773,16 @@ class _AuthoringResolver:
                     formId=hex32(fid),
                 )
             index = _records._master_index(self.base_masters, explicit_plugin)
-            if index is None:
+            origin: str | None = None
+            if index is not None:
+                origin = self.base_masters[index]
+            else:
+                template_index = _records._master_index(
+                    self.template_masters, explicit_plugin
+                )
+                if template_index is not None:
+                    origin = self.template_masters[template_index]
+            if origin is None:
                 self._fail(
                     f"Reference {original!r} could not be resolved: plugin "
                     f"{explicit_plugin!r} is not an existing master in {self.target_name} "
@@ -599,7 +792,6 @@ class _AuthoringResolver:
                     origin=explicit_plugin,
                     formId=hex32(fid),
                 )
-            origin = self.base_masters[index]
             self._remember_origin(origin)
             return {
                 "origin": origin,
@@ -723,11 +915,13 @@ class _AuthoringResolver:
                 continue
             if _records._master_index(self.base_masters, origin) is not None:
                 continue
+            if _records._master_index(self.template_masters, origin) is not None:
+                continue
             if _records._master_index(missing, origin) is not None:
                 continue
             missing.append(origin)
-        self.added_masters = missing
-        self.final_masters = list(self.base_masters) + missing
+        self.added_masters = list(self.template_masters) + missing
+        self.final_masters = list(self.base_masters) + list(self.added_masters)
         return self.final_masters
 
     def encode(self, canonical: dict[str, Any]) -> int:
@@ -1659,6 +1853,7 @@ def _create_authored_record(
     home: str | Path | None,
     workspace: str | Path | None,
     error_cls: type[AuthoringError],
+    template_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     clean_editor_id = _new_records._normalize_editor_id(editor_id)
     clean_symbol = _new_records._normalize_symbol(symbol)
@@ -1706,13 +1901,19 @@ def _create_authored_record(
         list(raw_subrecords), clean_editor_id
     )
     payload = _new_records._build_record_payload(subrecords)
+    if template_info is not None:
+        record_flags = int(template_info["record"].flags) & ~COMPRESSED_FLAG
+        record_form_version = _new_records._record_form_version(
+            template_info["record"]
+        )
+    else:
+        record_flags = 0
+        record_form_version = _new_records.DEFAULT_FORM_VERSION
     new_record = _records.RawRecord(
         signature=signature.encode("ascii"),
-        flags=0,
+        flags=record_flags,
         form_id=new_raw_form_id,
-        header_tail=_new_records._header_tail(
-            _new_records.DEFAULT_FORM_VERSION
-        ),
+        header_tail=_new_records._header_tail(record_form_version),
         data=payload,
     )
     group = _records._find_or_create_group(
@@ -1738,6 +1939,8 @@ def _create_authored_record(
         final_draft, target_name, new_raw_form_id
     )
     final_editor_id = identity.get("editorId")
+    source_mode = "template" if template_info is not None else "raw"
+    template_brief = _template_brief(template_info)
     allocation_entry = {
         "formId": hex32(new_raw_form_id),
         "rawFormId": new_raw_form_id,
@@ -1747,8 +1950,8 @@ def _create_authored_record(
         "signature": signature,
         "editorId": final_editor_id,
         "symbol": clean_symbol,
-        "source": "raw",
-        "template": None,
+        "source": source_mode,
+        "template": template_brief,
     }
     allocations.append(allocation_entry)
     if clean_symbol is not None:
@@ -1780,6 +1983,9 @@ def _create_authored_record(
             "symbol": clean_symbol,
             "masters": list(final_masters),
             "addedMasters": list(resolver.added_masters),
+            "source": source_mode,
+            "mode": source_mode,
+            "template": template_brief,
         }
     )
     schema_decoded, schema_error, schema_warnings, schema_findings = (
@@ -1800,6 +2006,8 @@ def _create_authored_record(
         "objectId": hex24(object_id),
         "editorId": final_editor_id,
         "symbol": clean_symbol,
+        "source": source_mode,
+        "template": template_brief,
         "summary": report["summaryText"],
     }
     result = _stage_edit(
@@ -1832,7 +2040,9 @@ def _create_authored_record(
         home=home,
         workspace=workspace,
     )
-    result["source"] = "authored"
+    result["source"] = source_mode
+    result["mode"] = source_mode
+    result["template"] = template_brief
     result["symbol"] = clean_symbol
     result["objectId"] = hex24(object_id)
     result["editorId"] = final_editor_id
@@ -1842,10 +2052,12 @@ def _create_authored_record(
 def container_create(
     target: str | Path,
     *,
+    template: Any = None,
+    template_plugin: Any = None,
     editor_id: str | None = None,
     items: Any = None,
     count: Any = None,
-    weight: Any = 0.0,
+    weight: Any = None,
     flags: Any = None,
     template_flags: Any = None,
     form_id: str | int | None = None,
@@ -1861,17 +2073,23 @@ def container_create(
 ) -> dict[str, Any]:
     """Create and stage or apply a new CONT container record.
 
-    Items are ordered and each entry accepts an item reference plus an optional
-    count and extra data. Count defaults to the number of items and may be set
-    explicitly. Template flags accept an integer, names, a name list, or a name
-    map. Missing references raise a structured error before any plan is
-    created or target file is written.
+    When template is supplied, the template record's model, flags, weight,
+    and other subrecords are cloned before any supplied item or field
+    overrides are applied. Raw creation without a template builds OBND, COCT,
+    items, and DATA. Items are ordered and each entry accepts an item
+    reference plus an optional count and extra data. Count defaults to the
+    number of items and may be set explicitly. Template flags accept an
+    integer, names, a name list, or a name map. Missing references raise a
+    structured error before any plan is created or target file is written.
     """
     error_cls = ContainerAuthoringError
     _validate_apply_flags(apply, force, allow_official_master, error_cls)
     flag_value = _resolve_flags_argument(flags, template_flags, "container", error_cls)
-    final_flags = 0 if flag_value is None else int(flag_value)
-    weight_value = _float_value(weight, label="weight", error_cls=error_cls)
+    weight_value = (
+        _float_value(weight, label="weight", error_cls=error_cls)
+        if weight is not None
+        else None
+    )
 
     target_path = _check_target(
         target,
@@ -1904,7 +2122,21 @@ def container_create(
         allocations = []
         symbolic_refs = []
         metadata = {}
-    base_masters = _masters_of(base_bytes, target_name)
+    base_plugin = _records.parse_plugin_bytes(base_bytes, name=target_name)
+    base_masters = list(base_plugin.masters)
+    template_info = _load_template_info(
+        template,
+        template_plugin,
+        target_name=target_name,
+        target_path=target_path,
+        base_bytes=base_bytes,
+        base_plugin=base_plugin,
+        workspace=workspace,
+        lookup_record=lookup_record or resolve_form_id,
+        error_cls=error_cls,
+    )
+    if template_info is not None:
+        _validate_container_template(template, template_info, error_cls=error_cls)
     resolver = _AuthoringResolver(
         draft_bytes=base_bytes,
         target_name=target_name,
@@ -1912,28 +2144,108 @@ def container_create(
         symbolic_refs=symbolic_refs,
         lookup=lookup,
         error_cls=error_cls,
+        template_masters=_template_plugin_masters(
+            template_info, target_name=target_name
+        ),
     )
     parsed_items = _parse_container_items(items, resolver, error_cls=error_cls)
-    final_count = _normalize_container_count(count, parsed_items, error_cls=error_cls)
-    if final_count > 0xFFFFFFFF:
-        raise _error(
-            error_cls,
-            "Container count must fit in an unsigned 32-bit integer.",
-            "invalid_value",
-            field="count",
-            value=final_count,
-        )
     resolver.finalize()
+    final_masters = resolver.final_masters
 
-    raw_subrecords: list[tuple[bytes, bytes]] = [
-        (b"OBND", _OBND_ZERO),
-        (b"COCT", struct.pack("<I", final_count)),
-    ]
-    for entry in parsed_items:
-        raw_subrecords.extend(_encode_container_entry(entry, resolver))
-    raw_subrecords.append(
-        (b"DATA", struct.pack("<Bf", final_flags, weight_value))
-    )
+    preserved_template_subs: list[tuple[bytes, bytes]] = []
+    if template_info is not None:
+        template_subs = list(template_info["subrecords"])
+        template_has_data = any(sig == b"DATA" for sig, _ in template_subs)
+        flags_override = flag_value
+        weight_override = weight_value
+        if not template_has_data:
+            if flags_override is None:
+                flags_override = 0
+            if weight_override is None:
+                weight_override = 0.0
+        if items is not None:
+            final_count = _normalize_container_count(
+                count, parsed_items, error_cls=error_cls
+            )
+            entry_subs: list[tuple[bytes, bytes]] = []
+            for entry in parsed_items:
+                entry_subs.extend(_encode_container_entry(entry, resolver))
+        else:
+            entry_subs = [
+                (signature, bytes(payload))
+                for signature, payload in template_subs
+                if signature in (b"CNTO", b"COED")
+            ]
+            if count is not None:
+                final_count = _normalize_container_count(
+                    count, parsed_items, error_cls=error_cls
+                )
+            elif not any(sig == b"COCT" for sig, _ in template_subs):
+                final_count = sum(
+                    1 for sig, _ in template_subs if sig == b"CNTO"
+                )
+            else:
+                final_count = None
+        if final_count is not None and final_count > 0xFFFFFFFF:
+            raise _error(
+                error_cls,
+                "Container count must fit in an unsigned 32-bit integer.",
+                "invalid_value",
+                field="count",
+                value=final_count,
+            )
+        for signature, payload in template_subs:
+            if signature in (b"CNTO", b"COED"):
+                if items is None:
+                    preserved_template_subs.append((signature, bytes(payload)))
+            elif signature == b"COCT":
+                if final_count is None:
+                    preserved_template_subs.append((signature, bytes(payload)))
+            elif signature == b"DATA":
+                if flags_override is None and weight_override is None:
+                    preserved_template_subs.append((signature, bytes(payload)))
+            elif signature == b"EDID" and editor_id is not None:
+                continue
+            else:
+                preserved_template_subs.append((signature, bytes(payload)))
+        raw_subrecords = _rebuild_container_subrecords(
+            template_subs,
+            entry_subs,
+            flags_value=flags_override,
+            weight_value=weight_override,
+            final_count=final_count,
+            error_cls=error_cls,
+        )
+        _check_template_preserved(
+            template_info,
+            preserved_template_subs,
+            final_masters=final_masters,
+            target_name=target_name,
+            error_cls=error_cls,
+        )
+    else:
+        final_flags = 0 if flag_value is None else int(flag_value)
+        final_weight = 0.0 if weight_value is None else weight_value
+        final_count = _normalize_container_count(
+            count, parsed_items, error_cls=error_cls
+        )
+        if final_count > 0xFFFFFFFF:
+            raise _error(
+                error_cls,
+                "Container count must fit in an unsigned 32-bit integer.",
+                "invalid_value",
+                field="count",
+                value=final_count,
+            )
+        raw_subrecords = [
+            (b"OBND", _OBND_ZERO),
+            (b"COCT", struct.pack("<I", final_count)),
+        ]
+        for entry in parsed_items:
+            raw_subrecords.extend(_encode_container_entry(entry, resolver))
+        raw_subrecords.append(
+            (b"DATA", struct.pack("<Bf", final_flags, final_weight))
+        )
 
     def build_report(
         final_subs: list[tuple[bytes, bytes]],
@@ -1953,6 +2265,8 @@ def container_create(
             "flagNames": parsed["flagNames"],
             "templateFlags": parsed["templateFlags"],
             "templateFlagNames": parsed["templateFlagNames"],
+            "source": "template" if template_info is not None else "raw",
+            "template": _template_brief(template_info),
         }
         change = _entry_change_summary(
             [], parsed["items"], leveled=False, label="items"
@@ -1995,17 +2309,20 @@ def container_create(
         home=home,
         workspace=workspace,
         error_cls=error_cls,
+        template_info=template_info,
     )
 
 
 def leveled_list_create(
     target: str | Path,
     *,
+    template: Any = None,
+    template_plugin: Any = None,
     kind: Any = None,
     signature: Any = None,
     editor_id: str | None = None,
     entries: Any = None,
-    chance_none: Any = 0,
+    chance_none: Any = None,
     count: Any = None,
     flags: Any = None,
     template_flags: Any = None,
@@ -2023,27 +2340,37 @@ def leveled_list_create(
 ) -> dict[str, Any]:
     """Create and stage or apply a new LVLI, LVLN, or LVSP record.
 
-    Entries are ordered and each entry accepts a reference, level, count, and
-    optional extra data for LVLI and LVLN. chance_none sets the Chance None
-    byte. Template flags accept an integer, names, a name list, or a name map.
-    Missing references raise a structured error before any plan is created or
-    target file is written.
+    When template is supplied, the template record's header, flags, chance,
+    global, and other subrecords are cloned before supplied entry or field
+    overrides are applied. The template signature is inferred when kind and
+    signature are omitted. Raw creation without a template builds OBND, LVLD,
+    LVLF, LLCT, and entries. Entries are ordered and each entry accepts a
+    reference, level, count, and optional extra data for LVLI and LVLN.
+    chance_none sets the Chance None byte. Template flags accept an integer,
+    names, a name list, or a name map. Missing references raise a structured
+    error before any plan is created or target file is written.
     """
     error_cls = LeveledListAuthoringError
     _validate_apply_flags(apply, force, allow_official_master, error_cls)
-    final_signature = _normalize_leveled_signature(
-        kind=kind, signature=signature, error_cls=error_cls
-    )
-    flag_value = _resolve_flags_argument(
-        flags, template_flags, final_signature, error_cls
-    )
-    final_flags = 0 if flag_value is None else int(flag_value)
-    chance = _int_value(
-        chance_none,
-        label="chance_none",
-        minimum=0,
-        maximum=100,
-        error_cls=error_cls,
+    requested_signature: str | None = None
+    if kind is not None or signature is not None:
+        requested_signature = _normalize_leveled_signature(
+            kind=kind, signature=signature, error_cls=error_cls
+        )
+    elif template is None:
+        requested_signature = _normalize_leveled_signature(
+            kind=kind, signature=signature, error_cls=error_cls
+        )
+    chance_value = (
+        _int_value(
+            chance_none,
+            label="chance_none",
+            minimum=0,
+            maximum=100,
+            error_cls=error_cls,
+        )
+        if chance_none is not None
+        else None
     )
 
     target_path = _check_target(
@@ -2077,7 +2404,39 @@ def leveled_list_create(
         allocations = []
         symbolic_refs = []
         metadata = {}
-    base_masters = _masters_of(base_bytes, target_name)
+    base_plugin = _records.parse_plugin_bytes(base_bytes, name=target_name)
+    base_masters = list(base_plugin.masters)
+    template_info = _load_template_info(
+        template,
+        template_plugin,
+        target_name=target_name,
+        target_path=target_path,
+        base_bytes=base_bytes,
+        base_plugin=base_plugin,
+        workspace=workspace,
+        lookup_record=lookup_record or resolve_form_id,
+        error_cls=error_cls,
+    )
+    if template_info is not None:
+        final_signature = _validate_leveled_template(
+            template,
+            template_info,
+            requested_signature=requested_signature,
+            error_cls=error_cls,
+        )
+    else:
+        assert requested_signature is not None
+        final_signature = requested_signature
+    flag_value = _resolve_flags_argument(
+        flags, template_flags, final_signature, error_cls
+    )
+    if global_value is not None and final_signature not in ("LVLI", "LVLN"):
+        raise _error(
+            error_cls,
+            "Leveled spell lists do not have a Global field.",
+            "invalid_value",
+            field="global_value",
+        )
     resolver = _AuthoringResolver(
         draft_bytes=base_bytes,
         target_name=target_name,
@@ -2085,6 +2444,9 @@ def leveled_list_create(
         symbolic_refs=symbolic_refs,
         lookup=lookup,
         error_cls=error_cls,
+        template_masters=_template_plugin_masters(
+            template_info, target_name=target_name
+        ),
     )
     parsed_entries = _parse_leveled_entries(
         entries,
@@ -2092,33 +2454,129 @@ def leveled_list_create(
         signature=final_signature,
         error_cls=error_cls,
     )
-    final_count, _auto_count = _normalize_leveled_count(
-        count, parsed_entries, error_cls=error_cls
+    global_canonical = (
+        resolver.resolve(global_value) if global_value is not None else None
     )
-    global_canonical = None
-    if global_value is not None:
-        if final_signature not in ("LVLI", "LVLN"):
-            raise _error(
-                error_cls,
-                "Leveled spell lists do not have a Global field.",
-                "invalid_value",
-                field="global_value",
-            )
-        global_canonical = resolver.resolve(global_value)
     resolver.finalize()
+    final_masters = resolver.final_masters
 
-    raw_subrecords: list[tuple[bytes, bytes]] = [
-        (b"OBND", _OBND_ZERO),
-        (b"LVLD", bytes([chance])),
-        (b"LVLF", bytes([final_flags])),
-    ]
-    if global_canonical is not None:
-        raw_subrecords.append(
-            (b"LVLG", struct.pack("<I", resolver.encode(global_canonical)))
+    preserved_template_subs: list[tuple[bytes, bytes]] = []
+    if template_info is not None:
+        template_subs = list(template_info["subrecords"])
+        has_lvld = any(sig == b"LVLD" for sig, _ in template_subs)
+        has_lvlf = any(sig == b"LVLF" for sig, _ in template_subs)
+        has_llct = any(sig == b"LLCT" for sig, _ in template_subs)
+        if entries is not None:
+            final_count, _auto_count = _normalize_leveled_count(
+                count, parsed_entries, error_cls=error_cls
+            )
+            entry_subs: list[tuple[bytes, bytes]] = []
+            for entry in parsed_entries:
+                entry_subs.extend(_encode_leveled_entry(entry, resolver))
+        else:
+            entry_subs = [
+                (signature_bytes, bytes(payload))
+                for signature_bytes, payload in template_subs
+                if signature_bytes in (b"LVLO", b"COED")
+            ]
+            if count is not None:
+                final_count, _auto_count = _normalize_leveled_count(
+                    count, parsed_entries, error_cls=error_cls
+                )
+            elif has_llct:
+                final_count = None
+            else:
+                entry_count = sum(
+                    1 for sig, _ in template_subs if sig == b"LVLO"
+                )
+                if entry_count > 0xFF:
+                    raise _error(
+                        error_cls,
+                        "A leveled list can hold at most 255 entries in its count "
+                        "byte; pass count explicitly.",
+                        "invalid_value",
+                        field="count",
+                        entryCount=entry_count,
+                    )
+                final_count = entry_count
+        chance_override = chance_value
+        if chance_override is None and not has_lvld:
+            chance_override = 0
+        flags_override = flag_value
+        if flags_override is None and not has_lvlf:
+            flags_override = 0
+        global_raw = (
+            resolver.encode(global_canonical)
+            if global_canonical is not None
+            else None
         )
-    raw_subrecords.append((b"LLCT", bytes([final_count])))
-    for entry in parsed_entries:
-        raw_subrecords.extend(_encode_leveled_entry(entry, resolver))
+        for signature_bytes, payload in template_subs:
+            if signature_bytes in (b"LVLO", b"COED"):
+                if entries is None:
+                    preserved_template_subs.append(
+                        (signature_bytes, bytes(payload))
+                    )
+            elif signature_bytes == b"LVLD":
+                if chance_override is None:
+                    preserved_template_subs.append(
+                        (signature_bytes, bytes(payload))
+                    )
+            elif signature_bytes == b"LVLF":
+                if flags_override is None:
+                    preserved_template_subs.append(
+                        (signature_bytes, bytes(payload))
+                    )
+            elif signature_bytes == b"LVLG":
+                if global_raw is None:
+                    preserved_template_subs.append(
+                        (signature_bytes, bytes(payload))
+                    )
+            elif signature_bytes == b"LLCT":
+                if final_count is None:
+                    preserved_template_subs.append(
+                        (signature_bytes, bytes(payload))
+                    )
+            elif signature_bytes == b"EDID" and editor_id is not None:
+                continue
+            else:
+                preserved_template_subs.append(
+                    (signature_bytes, bytes(payload))
+                )
+        raw_subrecords = _rebuild_leveled_subrecords(
+            template_subs,
+            entry_subs,
+            signature=final_signature,
+            chance_none=chance_override,
+            flags_value=flags_override,
+            count_value=final_count,
+            global_raw=global_raw,
+            error_cls=error_cls,
+        )
+        _check_template_preserved(
+            template_info,
+            preserved_template_subs,
+            final_masters=final_masters,
+            target_name=target_name,
+            error_cls=error_cls,
+        )
+    else:
+        final_count, _auto_count = _normalize_leveled_count(
+            count, parsed_entries, error_cls=error_cls
+        )
+        chance = 0 if chance_value is None else chance_value
+        final_flags = 0 if flag_value is None else int(flag_value)
+        raw_subrecords = [
+            (b"OBND", _OBND_ZERO),
+            (b"LVLD", bytes([chance])),
+            (b"LVLF", bytes([final_flags])),
+        ]
+        if global_canonical is not None:
+            raw_subrecords.append(
+                (b"LVLG", struct.pack("<I", resolver.encode(global_canonical)))
+            )
+        raw_subrecords.append((b"LLCT", bytes([final_count])))
+        for entry in parsed_entries:
+            raw_subrecords.extend(_encode_leveled_entry(entry, resolver))
 
     def build_report(
         final_subs: list[tuple[bytes, bytes]],
@@ -2143,6 +2601,8 @@ def leveled_list_create(
             "templateFlags": parsed["templateFlags"],
             "templateFlagNames": parsed["templateFlagNames"],
             "global": parsed["global"],
+            "source": "template" if template_info is not None else "raw",
+            "template": _template_brief(template_info),
         }
         change = _entry_change_summary(
             [], parsed["entries"], leveled=True, label="entries"
@@ -2185,6 +2645,7 @@ def leveled_list_create(
         home=home,
         workspace=workspace,
         error_cls=error_cls,
+        template_info=template_info,
     )
 
 
@@ -2319,6 +2780,11 @@ def _stage_edit(
         report["validation"] = combined
         preview[preview_key] = report
         preview["entryChanges"] = report.get("changes")
+        if "source" in report:
+            preview["source"] = report["source"]
+            preview["mode"] = report["source"]
+        if "template" in report:
+            preview["template"] = report["template"]
         original_summary = str(preview.get("summary") or "")
         preview["summary"] = f"{original_summary} {report['summaryText']}".strip()
         preview["validation"] = combined
