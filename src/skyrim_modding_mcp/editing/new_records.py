@@ -796,6 +796,10 @@ def create_record(
     resolve_form_id: Callable[[Any], Any] | None = None,
     lookup_record: Callable[[Any], Any] | None = None,
     _extra_groups: Callable[[int], list[_records.RawGroup]] | None = None,
+    _record_placer: Callable[
+        [_records.ParsedPlugin, _records.RawRecord, int], None
+    ]
+    | None = None,
     _template_specs_builder: Callable[
         [list[tuple[bytes, bytes]]], list[tuple[str, Any]]
     ]
@@ -1080,15 +1084,18 @@ def create_record(
                     header_tail=_header_tail(final_form_version),
                     data=payload,
                 )
-                group = _records._find_or_create_group(
-                    working.children,
-                    label=final_signature,
-                    group_type=0,
-                    rest=b"\x00" * 8,
-                )
-                group.children.append(new_record)
-                if _extra_groups is not None:
-                    group.children.extend(_extra_groups(new_raw_form_id))
+                if _record_placer is not None:
+                    _record_placer(working, new_record, new_raw_form_id)
+                else:
+                    group = _records._find_or_create_group(
+                        working.children,
+                        label=final_signature,
+                        group_type=0,
+                        rest=b"\x00" * 8,
+                    )
+                    group.children.append(new_record)
+                    if _extra_groups is not None:
+                        group.children.extend(_extra_groups(new_raw_form_id))
                 _records._set_num_records(working)
                 draft_bytes = working.to_bytes()
                 try:

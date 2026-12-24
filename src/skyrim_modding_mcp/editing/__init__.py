@@ -83,6 +83,12 @@ from .containers_leveled import (
     leveled_list_create,
     leveled_list_edit,
 )
+from .cells import (
+    CellCreateError,
+    build_cell_subrecords,
+    cell_create,
+    create_cell,
+)
 from .worldspaces import (
     WorldspaceCreateError,
     build_worldspace_subrecords,
@@ -143,11 +149,15 @@ __all__ = [
     "RawGroup",
     "RawRecord",
     "ValidationFailedError",
+    "CellCreateError",
     "WorldspaceCreateError",
     "allocate_local_form_id",
     "append_plan_step",
     "apply_plan",
+    "build_cell_subrecords",
     "build_worldspace_subrecords",
+    "cell_create",
+    "create_cell",
     "copy_record_override",
     "container_create",
     "container_edit",
