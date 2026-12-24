@@ -625,14 +625,33 @@ def _discover_matching_source_tables(source: Path, language: str) -> list[Path]:
         f"{source.stem}_{language}.{extension}".casefold()
         for extension in STRING_TABLE_EXTENSIONS.values()
     }
+    preferred_names = {
+        f"{source.stem}_{language}.{extension}": extension
+        for extension in STRING_TABLE_EXTENSIONS.values()
+    }
     found: list[Path] = []
     try:
         children = sorted(strings_dir.iterdir(), key=lambda item: item.name.lower())
     except OSError:
         return []
+    # On case-sensitive filesystems an older table set may still exist beside
+    # the current lowercase bundle. Prefer the exact language name when it is
+    # present and return only one file per table extension.
+    by_extension: dict[str, Path] = {}
     for child in children:
-        if child.is_file() and child.name.casefold() in wanted_names:
-            found.append(child)
+        if not child.is_file():
+            continue
+        if child.name in preferred_names:
+            by_extension.setdefault(preferred_names[child.name], child)
+    for child in children:
+        if not child.is_file() or child.name.casefold() not in wanted_names:
+            continue
+        extension = child.suffix.lstrip(".").upper()
+        by_extension.setdefault(extension, child)
+    for extension in STRING_TABLE_EXTENSIONS.values():
+        table = by_extension.get(extension)
+        if table is not None:
+            found.append(table)
     return found
 
 
