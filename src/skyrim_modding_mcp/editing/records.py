@@ -21,7 +21,8 @@ from .errors import EditingError
 from .paths import EDIT_LOCK, resolve_target_path, workspace_dir
 from .plugins import OFFICIAL_MASTERS, PluginError
 from .preview import register_preview_helper
-from .service import submit_edit
+from .service import append_plan_step, load_pending_plan, submit_edit
+from .store import read_draft
 from .validation import PLUGIN_SUFFIXES
 
 HEADER_MAGIC = b"TES4"
@@ -348,6 +349,20 @@ def _record_editor_id(record: RawRecord) -> str | None:
         if signature == b"EDID":
             return payload.rstrip(b"\x00").decode("utf-8", "replace")
     return None
+
+
+def _entry_raw_matches(entry: dict[str, Any], raw_form_id: int) -> bool:
+    raw = entry.get("rawFormId")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if (raw & 0xFFFFFFFF) == raw_form_id:
+            return True
+    value = entry.get("formId")
+    if isinstance(value, str):
+        try:
+            return (_parse_record_form_id(value) & 0xFFFFFFFF) == raw_form_id
+        except Exception:
+            return False
+    return False
 
 
 def _collect_typed_formids(value: Any, out: list[int], depth: int = 0) -> None:
@@ -1070,6 +1085,7 @@ def override_record(
     replace: bool = False,
     apply: bool = False,
     allow_official_master: bool = False,
+    plan_id: str | None = None,
     home: str | Path | None = None,
     workspace: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -1102,9 +1118,16 @@ def override_record(
                 code="plugin_not_found",
                 targetPath=str(target_path),
             )
+        existing_plan: dict[str, Any] | None = None
+        if plan_id is not None:
+            existing_plan = load_pending_plan(
+                plan_id, target_path=target_path, home=home, workspace=workspace
+            )
+            target_bytes = read_draft(existing_plan)
+        else:
+            target_bytes = target_path.read_bytes()
         source_path = _resolve_source_plugin(source, workspace=workspace)
         source_bytes = source_path.read_bytes()
-        target_bytes = target_path.read_bytes()
         try:
             source_plugin = parse_plugin_bytes(source_bytes, name=source_path.name)
         except PluginError as exc:
@@ -1293,28 +1316,66 @@ def override_record(
             "replace": replaced,
             "addedMasters": list(added_masters),
         }
-        result = submit_edit(
-            target_path,
-            draft_bytes=draft,
-            operations=[operation],
-            masters=final_masters,
-            metadata={
-                "plugin": {
-                    "operation": "override_record",
-                    "sourcePath": str(source_path),
-                    "sourceMasters": list(source_plugin.masters),
-                    "mastersBefore": target_masters_before,
-                    "mastersAfter": final_masters,
-                    "addedMasters": list(added_masters),
-                    "record": record_info,
-                    "replaced": replaced,
-                    "remappedSelfRecords": remapped_self,
-                }
-            },
-            apply=apply_flag,
-            home=home,
-            workspace=workspace,
-        )
+        plugin_metadata = {
+            "operation": "override_record",
+            "sourcePath": str(source_path),
+            "sourceMasters": list(source_plugin.masters),
+            "mastersBefore": target_masters_before,
+            "mastersAfter": final_masters,
+            "addedMasters": list(added_masters),
+            "record": record_info,
+            "replaced": replaced,
+            "remappedSelfRecords": remapped_self,
+        }
+        if existing_plan is not None:
+            import copy
+
+            allocations = copy.deepcopy(
+                list(existing_plan.get("formIdAllocations") or [])
+            )
+            symbolic_refs = copy.deepcopy(
+                list(existing_plan.get("symbolicReferences") or [])
+            )
+            combined_operations = copy.deepcopy(
+                list(existing_plan.get("operations") or [])
+            )
+            if added_masters:
+                from .new_records import _remap_plan_entries
+
+                _remap_plan_entries(
+                    allocations,
+                    symbolic_refs,
+                    combined_operations,
+                    len(target_masters_before),
+                    len(final_masters),
+                )
+            combined_operations.append(operation)
+            metadata = dict(existing_plan.get("metadata") or {})
+            metadata["plugin"] = plugin_metadata
+            result = append_plan_step(
+                plan_id,
+                target_path=target_path,
+                draft_bytes=draft,
+                operations=combined_operations,
+                masters=final_masters,
+                form_id_allocations=allocations,
+                symbolic_references=symbolic_refs,
+                metadata=metadata,
+                home=home,
+                workspace=workspace,
+                apply=apply_flag,
+            )
+        else:
+            result = submit_edit(
+                target_path,
+                draft_bytes=draft,
+                operations=[operation],
+                masters=final_masters,
+                metadata={"plugin": plugin_metadata},
+                apply=apply_flag,
+                home=home,
+                workspace=workspace,
+            )
         result.update(
             {
                 "action": "override_record",
@@ -1348,6 +1409,7 @@ def delete_record(
     signature: str | None = None,
     apply: bool = False,
     allow_official_master: bool = False,
+    plan_id: str | None = None,
     home: str | Path | None = None,
     workspace: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -1378,7 +1440,14 @@ def delete_record(
                 code="plugin_not_found",
                 targetPath=str(target_path),
             )
-        target_bytes = target_path.read_bytes()
+        existing_plan: dict[str, Any] | None = None
+        if plan_id is not None:
+            existing_plan = load_pending_plan(
+                plan_id, target_path=target_path, home=home, workspace=workspace
+            )
+            target_bytes = read_draft(existing_plan)
+        else:
+            target_bytes = target_path.read_bytes()
         try:
             target_plugin = parse_plugin_bytes(target_bytes, name=target_path.name)
         except PluginError as exc:
@@ -1517,25 +1586,75 @@ def delete_record(
             "objectId": record_info["objectId"],
             "lookup": lookup_mode,
         }
-        result = submit_edit(
-            target_path,
-            draft_bytes=draft,
-            operations=[operation],
-            masters=list(target_plugin.masters),
-            metadata={
-                "plugin": {
-                    "operation": "delete_record",
-                    "masters": list(target_plugin.masters),
-                    "record": record_info,
-                    "lookup": lookup_mode,
-                    "recordCountBefore": counts_before,
-                    "recordCountAfter": remaining_expected,
-                }
-            },
-            apply=apply_flag,
-            home=home,
-            workspace=workspace,
-        )
+        plugin_metadata = {
+            "operation": "delete_record",
+            "masters": list(target_plugin.masters),
+            "record": record_info,
+            "lookup": lookup_mode,
+            "recordCountBefore": counts_before,
+            "recordCountAfter": remaining_expected,
+        }
+        if existing_plan is not None:
+            import copy
+
+            allocations = copy.deepcopy(
+                list(existing_plan.get("formIdAllocations") or [])
+            )
+            symbolic_refs = copy.deepcopy(
+                list(existing_plan.get("symbolicReferences") or [])
+            )
+            allocations = [
+                item
+                for item in allocations
+                if not (
+                    isinstance(item, dict)
+                    and _entry_raw_matches(item, deleted_raw)
+                )
+            ]
+            removed_symbols = {
+                item.get("symbol")
+                for item in symbolic_refs
+                if isinstance(item, dict)
+                and _entry_raw_matches(item, deleted_raw)
+            }
+            symbolic_refs = [
+                item
+                for item in symbolic_refs
+                if not (
+                    isinstance(item, dict)
+                    and item.get("symbol") in removed_symbols
+                )
+            ]
+            combined_operations = copy.deepcopy(
+                list(existing_plan.get("operations") or [])
+            )
+            combined_operations.append(operation)
+            metadata = dict(existing_plan.get("metadata") or {})
+            metadata["plugin"] = plugin_metadata
+            result = append_plan_step(
+                plan_id,
+                target_path=target_path,
+                draft_bytes=draft,
+                operations=combined_operations,
+                masters=list(target_plugin.masters),
+                form_id_allocations=allocations,
+                symbolic_references=symbolic_refs,
+                metadata=metadata,
+                home=home,
+                workspace=workspace,
+                apply=apply_flag,
+            )
+        else:
+            result = submit_edit(
+                target_path,
+                draft_bytes=draft,
+                operations=[operation],
+                masters=list(target_plugin.masters),
+                metadata={"plugin": plugin_metadata},
+                apply=apply_flag,
+                home=home,
+                workspace=workspace,
+            )
         result.update(
             {
                 "action": "delete_record",

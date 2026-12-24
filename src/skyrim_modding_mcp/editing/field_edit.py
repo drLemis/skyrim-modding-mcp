@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import math
+import struct
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +30,8 @@ RAW_SIG_KEYS = (
 PATH_KEYS = ("path", "field", "fieldPath")
 PAYLOAD_KEYS = ("payload", "value", "rawPayload", "raw_payload", "data")
 ENCODING_KEYS = ("encoding", "payloadEncoding", "rawEncoding", "payload_encoding")
+FORMID_PAYLOAD_KEYS = ("formid", "formId", "formID")
+PAYLOAD_PATCH_KEYS = ("formIds", "formIDPatches", "formIdPatches", "formidPatches")
 
 
 class RecordEditError(EditingError):
@@ -483,6 +486,128 @@ def _parse_raw_payload(
     encoding_hint: Any,
     index: int,
     signature: str,
+    formid_resolver: Callable[[Any], Any] | None = None,
+) -> bytes:
+    patch_source: Any = None
+    if isinstance(value, dict):
+        if "encoding" in value or (
+            "data" in value and set(value).issubset({"encoding", "data"})
+        ):
+            pass
+        elif any(key in value for key in FORMID_PAYLOAD_KEYS):
+            key = next(key for key in FORMID_PAYLOAD_KEYS if key in value)
+            label = f"Raw payload for {signature} at operation {index}"
+            extra = set(value) - {key, "encoding"}
+            if extra:
+                raise _error(
+                    f"{label} cannot combine a FormID payload with other keys.",
+                    "invalid_raw_payload",
+                    encoding="formid",
+                    keys=sorted(str(item) for item in extra),
+                )
+            if formid_resolver is None:
+                raise _error(
+                    f"{label} uses a FormID payload but no FormID resolver is available.",
+                    "invalid_raw_payload",
+                    encoding="formid",
+                )
+            resolved = formid_resolver(value[key])
+            if isinstance(resolved, tuple):
+                resolved = resolved[0]
+            if isinstance(resolved, bool) or not isinstance(resolved, int):
+                raise _error(
+                    f"{label} FormID value did not resolve to an integer FormID.",
+                    "invalid_form_id",
+                )
+            return struct.pack("<I", int(resolved) & 0xFFFFFFFF)
+        elif any(key in value for key in PAYLOAD_PATCH_KEYS):
+            patch_key = next(key for key in PAYLOAD_PATCH_KEYS if key in value)
+            patch_source = value[patch_key]
+            value = {
+                key: item
+                for key, item in value.items()
+                if key not in PAYLOAD_PATCH_KEYS
+            }
+            if not value:
+                raise _error(
+                    f"Raw payload for {signature} at operation {index} with FormID "
+                    "patches requires a base payload such as {\"hex\": \"...\"}.",
+                    "invalid_raw_payload",
+                )
+    raw = _parse_base_raw_payload(
+        value,
+        encoding_hint=encoding_hint,
+        index=index,
+        signature=signature,
+    )
+    if patch_source is None:
+        return raw
+    label = f"Raw payload for {signature} at operation {index}"
+    if isinstance(patch_source, dict):
+        patches: list[Any] = []
+        for offset_key, patch_value in patch_source.items():
+            try:
+                offset = int(str(offset_key).strip(), 0)
+            except (TypeError, ValueError) as exc:
+                raise _error(
+                    f"{label} FormID patch offset {offset_key!r} is not an integer.",
+                    "invalid_raw_payload",
+                ) from exc
+            patches.append({"offset": offset, "value": patch_value})
+    elif isinstance(patch_source, (list, tuple)):
+        patches = list(patch_source)
+    else:
+        raise _error(
+            f"{label} FormID patches must be a list of offset/value objects "
+            "or an object that maps offsets to values.",
+            "invalid_raw_payload",
+        )
+    if formid_resolver is None:
+        raise _error(
+            f"{label} uses FormID patches but no FormID resolver is available.",
+            "invalid_raw_payload",
+        )
+    result = bytearray(raw)
+    for patch_index, patch in enumerate(patches):
+        if not isinstance(patch, dict) or "offset" not in patch or "value" not in patch:
+            raise _error(
+                f"{label} FormID patch {patch_index} requires offset and value.",
+                "invalid_raw_payload",
+            )
+        offset = patch.get("offset")
+        if (
+            isinstance(offset, bool)
+            or not isinstance(offset, int)
+            or offset < 0
+        ):
+            raise _error(
+                f"{label} FormID patch {patch_index} offset must be a nonnegative integer.",
+                "invalid_raw_payload",
+            )
+        if offset + 4 > len(result):
+            raise _error(
+                f"{label} FormID patch {patch_index} at offset {offset} is outside "
+                f"the {len(result)}-byte payload.",
+                "invalid_raw_payload",
+            )
+        resolved = formid_resolver(patch.get("value"))
+        if isinstance(resolved, tuple):
+            resolved = resolved[0]
+        if isinstance(resolved, bool) or not isinstance(resolved, int):
+            raise _error(
+                f"{label} FormID patch {patch_index} value did not resolve to an integer FormID.",
+                "invalid_form_id",
+            )
+        struct.pack_into("<I", result, offset, int(resolved) & 0xFFFFFFFF)
+    return bytes(result)
+
+
+def _parse_base_raw_payload(
+    value: Any,
+    *,
+    encoding_hint: Any,
+    index: int,
+    signature: str,
 ) -> bytes:
     code = "invalid_raw_payload"
     label = f"Raw payload for {signature} at operation {index}"
@@ -675,7 +800,12 @@ def _normalize_occurrence(value: Any, *, default: int | None, label: str) -> int
     return value
 
 
-def _normalize_operation(raw: Any, index: int) -> dict[str, Any]:
+def _normalize_operation(
+    raw: Any,
+    index: int,
+    *,
+    formid_resolver: Callable[[Any], Any] | None = None,
+) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise _error(
             f"Operation {index} must be an object.",
@@ -762,6 +892,7 @@ def _normalize_operation(raw: Any, index: int) -> dict[str, Any]:
                 encoding_hint=encoding_hint,
                 index=index,
                 signature=signature,
+                formid_resolver=formid_resolver,
             )
         else:
             if payload_present:
@@ -915,11 +1046,15 @@ class _FormIdResolver:
         plugin_name: str,
         masters: list[str],
         lookup: Callable[[Any], Any] | None,
+        symbol_resolver: Callable[[Any], Any] | None = None,
+        ensure_master: Callable[[str], None] | None = None,
     ) -> None:
         self.plugin = plugin
         self.plugin_name = plugin_name
         self.masters = masters
         self.lookup = lookup
+        self.symbol_resolver = symbol_resolver
+        self.ensure_master = ensure_master
         self.plugin_key = _plugin_name_key(plugin_name)
         self.master_keys = [_plugin_name_key(master) for master in masters]
         self.local_records: list[dict[str, Any]] = []
@@ -933,7 +1068,74 @@ class _FormIdResolver:
                 }
             )
 
-    def _raw_for_origin(self, origin_key: str, object_id: int) -> tuple[int, str]:
+    def _resolve_symbol(self, symbol: str) -> tuple[int, dict[str, Any]]:
+        if self.symbol_resolver is None:
+            raise _error(
+                f"Symbolic reference {symbol!r} has no definition in this plan.",
+                "unknown_symbol",
+                symbol=symbol,
+            )
+        try:
+            result = self.symbol_resolver(symbol)
+        except EditingError:
+            raise
+        except Exception as exc:
+            raise _error(
+                f"Symbolic reference {symbol!r} could not be resolved: {_short_error(exc)}",
+                "unknown_symbol",
+                symbol=symbol,
+            ) from exc
+        if result is None:
+            raise _error(
+                f"Symbolic reference {symbol!r} is not defined by this plan.",
+                "unknown_symbol",
+                symbol=symbol,
+            )
+        meta: dict[str, Any] = {}
+        raw_value: Any = result
+        if isinstance(result, dict):
+            meta = dict(result)
+            raw_value = meta.get(
+                "rawFormId", meta.get("formId", meta.get("raw"))
+            )
+        if isinstance(raw_value, str):
+            parsed = parse_form_id(raw_value)
+            if parsed is None:
+                raise _error(
+                    f"Symbolic reference {symbol!r} has an invalid FormID: {raw_value!r}.",
+                    "invalid_form_id",
+                    symbol=symbol,
+                )
+            raw = int(parsed) & 0xFFFFFFFF
+        elif isinstance(raw_value, bool) or not isinstance(raw_value, int):
+            raise _error(
+                f"Symbolic reference {symbol!r} did not resolve to a FormID.",
+                "invalid_form_id",
+                symbol=symbol,
+            )
+        else:
+            raw = int(raw_value) & 0xFFFFFFFF
+        resolution: dict[str, Any] = {
+            "query": symbol,
+            "rawFormId": hex32(raw),
+            "origin": str(meta.get("origin") or meta.get("plugin") or self.plugin_name),
+            "objectId": hex24(raw & 0xFFFFFF),
+            "resolved": True,
+            "source": "symbol",
+            "symbol": symbol,
+        }
+        for key in ("signature", "editorId", "winningPlugin"):
+            if meta.get(key) is not None:
+                resolution[key] = meta[key]
+        return raw, resolution
+
+    def _raw_for_origin(
+        self,
+        origin_key: str,
+        object_id: int,
+        *,
+        display_origin: str | None = None,
+    ) -> tuple[int, str]:
         key = _plugin_name_key(origin_key)
         object_id &= 0xFFFFFF
         if key == self.plugin_key:
@@ -942,12 +1144,18 @@ class _FormIdResolver:
                 raise _error(
                     "Target plugin has too many masters to store a local FormID.",
                     "form_id_overflow",
-                    origin=origin_key,
+                    origin=display_origin or origin_key,
                 )
             return ((slot << 24) | object_id) & 0xFFFFFFFF, self.plugin_name
         for index, master in enumerate(self.masters):
             if self.master_keys[index] == key:
                 return ((index << 24) | object_id) & 0xFFFFFFFF, master
+        if self.ensure_master is not None:
+            self.ensure_master(display_origin or origin_key)
+            for index, master in enumerate(self.masters):
+                if _plugin_name_key(master) == key:
+                    return ((index << 24) | object_id) & 0xFFFFFFFF, master
+            return ((len(self.masters) << 24) | object_id) & 0xFFFFFFFF, display_origin or origin_key
         raise _error(
             f"FormID target origin {origin_key!r} is not the target plugin or one of its "
             f"masters ({', '.join(self.masters) or 'none'}). Add the master before editing.",
@@ -1023,6 +1231,8 @@ class _FormIdResolver:
         query = value.strip() if isinstance(value, str) else value
         if isinstance(query, str) and not query:
             raise _error("FormID value is empty.", "invalid_form_id")
+        if isinstance(query, str) and query.startswith("$"):
+            return self._resolve_symbol(query)
 
         if self.lookup is not None:
             try:
@@ -1114,7 +1324,9 @@ class _FormIdResolver:
             }
 
         # A master reference can be stored even when the master is not indexed.
-        raw, display_origin = self._raw_for_origin(origin_key, object_id)
+        raw, display_origin = self._raw_for_origin(
+            origin_key, object_id, display_origin=explicit_plugin
+        )
         return raw, {
             "query": query,
             "rawFormId": hex32(raw),
@@ -1345,6 +1557,8 @@ def _apply_schema_operation(
     masters: list[str],
     lookup: Callable[[Any], Any] | None,
     record_identity: dict[str, Any],
+    symbol_resolver: Callable[[Any], Any] | None = None,
+    ensure_master: Callable[[str], None] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     import bethkit as bk
 
@@ -1382,6 +1596,8 @@ def _apply_schema_operation(
             plugin_name=target_name,
             masters=masters,
             lookup=lookup,
+            symbol_resolver=symbol_resolver,
+            ensure_master=ensure_master,
         )
         resolutions: list[dict[str, Any]] = []
         try:
@@ -1733,6 +1949,12 @@ def _build_operation_result(
     effective_occurrence: int | None = None,
 ) -> dict[str, Any]:
     resolution_list = list(resolutions or [])
+    if (
+        spec.get("kind") == "raw"
+        and spec.get("formIdResolutions")
+        and not resolution_list
+    ):
+        resolution_list = list(spec.get("formIdResolutions") or [])
     occurrence = (
         effective_occurrence if effective_occurrence is not None else spec.get("occurrence")
     )
@@ -1898,6 +2120,144 @@ def _json_safe_operations(operations: list[Any]) -> list[Any]:
     return [_json_safe_value(item) for item in operations]
 
 
+def apply_record_operations_bytes(
+    current_bytes: bytes,
+    *,
+    target_name: str,
+    raw_form_id: int,
+    masters: list[str],
+    operations: list[dict[str, Any]] | None = None,
+    specs: list[dict[str, Any]] | None = None,
+    lookup: Callable[[Any], Any] | None = None,
+    symbol_resolver: Callable[[Any], Any] | None = None,
+    ensure_master: Callable[[str], None] | None = None,
+    record_identity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Apply normalized or raw edit operations to one serialized record.
+
+    Reusable by record_edit and new-record creation. The function always works
+    on plugin bytes and reopens the result through bethkit for schema findings.
+    """
+    if specs is None:
+        if operations is None:
+            raise _error(
+                "operations must be a non-empty list of edit operation objects.",
+                "invalid_operation",
+            )
+        initial_plugin = _open_plugin(current_bytes, target_name)
+        try:
+            initial_record = initial_plugin.find_record(raw_form_id)
+            if initial_record is None:
+                raise _error(
+                    f"No record with FormID {hex32(raw_form_id)} exists in the target plugin.",
+                    "record_not_found",
+                    record=raw_form_id,
+                )
+            if record_identity is None:
+                record_identity = _record_summary(initial_record, target_name)
+            form_ids = _FormIdResolver(
+                plugin=initial_plugin,
+                plugin_name=target_name,
+                masters=masters,
+                lookup=lookup,
+                symbol_resolver=symbol_resolver,
+                ensure_master=ensure_master,
+            )
+
+            specs = []
+            for index, raw_op in enumerate(operations):
+                raw_resolutions: list[dict[str, Any]] = []
+
+                def payload_resolver(value: Any) -> int:
+                    raw, resolution = form_ids.resolve(value)
+                    raw_resolutions.append(resolution)
+                    return raw
+
+                spec = _normalize_operation(
+                    raw_op,
+                    index,
+                    formid_resolver=payload_resolver,
+                )
+                if raw_resolutions and spec["kind"] == "raw":
+                    spec["formIdResolutions"] = raw_resolutions
+                specs.append(spec)
+        finally:
+            initial_plugin.close()
+    else:
+        if record_identity is None:
+            initial_plugin = _open_plugin(current_bytes, target_name)
+            try:
+                initial_record = initial_plugin.find_record(raw_form_id)
+                if initial_record is None:
+                    raise _error(
+                        f"No record with FormID {hex32(raw_form_id)} exists in the target plugin.",
+                        "record_not_found",
+                        record=raw_form_id,
+                    )
+                record_identity = _record_summary(initial_record, target_name)
+            finally:
+                initial_plugin.close()
+
+    runtime: _SchemaRuntime | None = None
+    try:
+        runtime = _SchemaRuntime()
+        current = current_bytes
+        operation_results: list[dict[str, Any]] = []
+        for spec in specs:
+            if spec["kind"] == "raw":
+                current, op_result = _apply_raw_operation(
+                    current,
+                    raw_form_id=raw_form_id,
+                    spec=spec,
+                    target_name=target_name,
+                    record_identity=record_identity,
+                )
+            else:
+                current, op_result = _apply_schema_operation(
+                    current,
+                    raw_form_id=raw_form_id,
+                    spec=spec,
+                    target_name=target_name,
+                    runtime=runtime,
+                    masters=masters,
+                    lookup=lookup,
+                    record_identity=record_identity,
+                    symbol_resolver=symbol_resolver,
+                    ensure_master=ensure_master,
+                )
+            operation_results.append(op_result)
+
+        final_plugin = _open_plugin(current, target_name)
+        try:
+            final_record = final_plugin.find_record(raw_form_id)
+            if final_record is None:
+                raise _error(
+                    f"Record {hex32(raw_form_id)} is missing after the edits.",
+                    "record_not_found",
+                    formId=hex32(raw_form_id),
+                )
+            final_identity = _record_summary(final_record, target_name)
+            schema_info = _inspect_schema(
+                runtime, final_plugin, final_record, final_identity
+            )
+        finally:
+            final_plugin.close()
+        return {
+            "draftBytes": current,
+            "initialRecord": record_identity,
+            "record": final_identity,
+            "operations": operation_results,
+            "schemaDecoded": bool(schema_info["decoded"]),
+            "schemaError": schema_info["error"],
+            "schemaWarnings": list(schema_info["warnings"]),
+            "schemaFindings": list(schema_info["findings"]),
+            "warnings": list(schema_info["warnings"]),
+        }
+    finally:
+        if runtime is not None:
+            runtime.close()
+
+
 def record_edit(
     plugin: str | Path,
     record: Any,
@@ -1908,6 +2268,7 @@ def record_edit(
     home: str | Path | None = None,
     workspace: str | Path | None = None,
     resolve_form_id: Callable[[Any], Any] | None = None,
+    plan_id: str | None = None,
 ) -> dict[str, Any]:
     """Plan and optionally apply schema-path or raw subrecord edits to one record.
 
@@ -1919,11 +2280,15 @@ def record_edit(
     ``"STAT/1:Object Bounds/payload/0:X1"``) and ``value`` for set/insert.
     Raw operations use ``signature``, ``occurrence``, and an explicit ``payload``
     form such as ``{"hex": "0102"}``, ``{"base64": "AQI="}``,
-    ``{"text": "abc"}``, ``"hex:0102"``, or ``"0x0102"``.
+    ``{"text": "abc"}``, ``"hex:0102"``, or ``"0x0102"``. Raw FormID payloads
+    may use ``{"formid": value}`` or a base payload with ``formIds`` patches.
 
     The default result is a pending editing-core plan. ``apply=True`` applies it
-    once after validation, with backup support. Invalid operations raise
-    ``RecordEditError`` before any plan is created or target file is written.
+    once after validation, with backup support. Pass ``plan_id`` to add this
+    edit to an existing pending plan that targets the same plugin; symbolic
+    references defined by that plan resolve in FormID fields and raw payloads.
+    Invalid operations raise ``RecordEditError`` before any plan is created or
+    target file is written.
     """
 
     if not isinstance(apply, bool):
@@ -1956,17 +2321,23 @@ def record_edit(
             targetPath=str(target),
         )
 
-    current_bytes = target.read_bytes()
+    from .service import append_plan_step, load_pending_plan
+    from .store import read_draft
+
+    existing_plan: dict[str, Any] | None = None
+    if plan_id is not None:
+        existing_plan = load_pending_plan(
+            plan_id, target_path=target, home=home, workspace=workspace
+        )
+        current_bytes = read_draft(existing_plan)
+    else:
+        current_bytes = target.read_bytes()
     if not current_bytes:
         raise _error(
             f"Target plugin is empty: {target}",
             "invalid_plugin",
             targetPath=str(target),
         )
-
-    specs: list[dict[str, Any]] = []
-    for index, raw_op in enumerate(operations):
-        specs.append(_normalize_operation(raw_op, index))
 
     # Find the record once to get its raw FormID and initial identity.
     initial_plugin = _open_plugin(current_bytes, target.name)
@@ -1980,53 +2351,28 @@ def record_edit(
         raise
     initial_plugin.close()
 
-    operation_results: list[dict[str, Any]] = []
-    runtime: _SchemaRuntime | None = None
-    try:
-        for spec in specs:
-            if spec["kind"] == "raw":
-                current_bytes, op_result = _apply_raw_operation(
-                    current_bytes,
-                    raw_form_id=raw_form_id,
-                    spec=spec,
-                    target_name=target.name,
-                    record_identity=initial_identity,
-                )
-            else:
-                if runtime is None:
-                    runtime = _SchemaRuntime()
-                current_bytes, op_result = _apply_schema_operation(
-                    current_bytes,
-                    raw_form_id=raw_form_id,
-                    spec=spec,
-                    target_name=target.name,
-                    runtime=runtime,
-                    masters=masters,
-                    lookup=resolve_form_id,
-                    record_identity=initial_identity,
-                )
-            operation_results.append(op_result)
-
-        if runtime is None:
-            runtime = _SchemaRuntime()
-        final_plugin = _open_plugin(current_bytes, target.name)
-        try:
-            final_record = final_plugin.find_record(raw_form_id)
-            if final_record is None:
-                raise _error(
-                    f"Record {hex32(raw_form_id)} is missing after the edits.",
-                    "record_not_found",
-                    formId=hex32(raw_form_id),
-                )
-            final_identity = _record_summary(final_record, target.name)
-            schema_info = _inspect_schema(
-                runtime, final_plugin, final_record, final_identity
-            )
-        finally:
-            final_plugin.close()
-    finally:
-        if runtime is not None:
-            runtime.close()
+    symbolic_refs = list((existing_plan or {}).get("symbolicReferences") or [])
+    symbol_usages: list[dict[str, Any]] = []
+    symbol_resolver = _make_symbol_resolver(symbolic_refs, symbol_usages)
+    applied_edit = apply_record_operations_bytes(
+        current_bytes,
+        target_name=target.name,
+        raw_form_id=raw_form_id,
+        operations=operations,
+        masters=masters,
+        lookup=resolve_form_id,
+        symbol_resolver=symbol_resolver,
+        record_identity=initial_identity,
+    )
+    final_bytes = applied_edit["draftBytes"]
+    operation_results = applied_edit["operations"]
+    final_identity = applied_edit["record"]
+    schema_info = {
+        "decoded": applied_edit["schemaDecoded"],
+        "error": applied_edit["schemaError"],
+        "warnings": applied_edit["schemaWarnings"],
+        "findings": applied_edit["schemaFindings"],
+    }
 
     all_changed = any(item.get("changed") for item in operation_results)
     schema_warnings = list(schema_info["warnings"])
@@ -2050,9 +2396,48 @@ def record_edit(
         ],
     }
 
+    if existing_plan is not None:
+        _append_symbol_references(symbolic_refs, symbol_usages, kind="record_edit")
+        metadata = dict(existing_plan.get("metadata") or {})
+        metadata["recordEdit"] = report
+        combined_operations = list(existing_plan.get("operations") or [])
+        combined_operations.extend(_json_safe_operations(operations))
+        record_label = f"{final_identity['signature']} {final_identity['formId']}"
+        if final_identity.get("editorId"):
+            record_label += f" ({final_identity['editorId']})"
+
+        def decorate(preview: dict[str, Any], combined: dict[str, Any]) -> None:
+            report["validation"] = combined
+            preview["recordEdit"] = report
+            original_summary = preview.get("summary") or ""
+            preview["summary"] = (
+                f"{original_summary} Edit {record_label}: {len(operation_results)} "
+                "operation(s). " + " | ".join(item["summary"] for item in operation_results)
+            ).strip()
+            preview["recordSummary"] = report["summary"]
+            preview["validation"] = combined
+
+        result = append_plan_step(
+            plan_id,
+            target_path=target,
+            draft_bytes=final_bytes,
+            operations=combined_operations,
+            masters=masters,
+            form_id_allocations=list(existing_plan.get("formIdAllocations") or []),
+            symbolic_references=symbolic_refs,
+            metadata=metadata,
+            extra_findings=schema_findings,
+            preview_update=decorate,
+            home=home,
+            workspace=workspace,
+            apply=apply,
+            force=force,
+        )
+        return _decorate_result(result, report)
+
     plan = create_plan(
         target,
-        draft_bytes=current_bytes,
+        draft_bytes=final_bytes,
         operations=_json_safe_operations(operations),
         masters=masters,
         metadata={"recordEdit": report},
@@ -2104,6 +2489,67 @@ def record_edit(
         applied["validation"] = combined_validation
         return _decorate_result(applied, report)
     return _decorate_result(updated_plan, report)
+
+
+def _make_symbol_resolver(
+    symbolic_refs: list[dict[str, Any]],
+    usages: list[dict[str, Any]],
+) -> Callable[[str], Any]:
+    def resolver(symbol: str) -> Any:
+        wanted = symbol.strip()
+        for entry in symbolic_refs:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("symbol") or "").strip() != wanted:
+                continue
+            raw = entry.get("rawFormId")
+            if raw is None:
+                parsed = parse_form_id(entry.get("formId"))
+                raw = int(parsed) if parsed is not None else None
+            if raw is None:
+                continue
+            form_hex = entry.get("formId") or hex32(int(raw))
+            usages.append(
+                {
+                    "symbol": wanted,
+                    "formId": form_hex,
+                    "rawFormId": int(raw),
+                }
+            )
+            return {
+                "rawFormId": int(raw),
+                "formId": form_hex,
+                "origin": entry.get("origin") or entry.get("plugin"),
+                "signature": entry.get("signature"),
+                "editorId": entry.get("editorId"),
+                "symbol": wanted,
+            }
+        return None
+
+    return resolver
+
+
+def _append_symbol_references(
+    symbolic_refs: list[dict[str, Any]],
+    usages: list[dict[str, Any]],
+    *,
+    kind: str,
+) -> None:
+    for usage in usages:
+        symbol = str(usage.get("symbol") or "").strip()
+        for entry in symbolic_refs:
+            if not isinstance(entry, dict) or str(entry.get("symbol") or "").strip() != symbol:
+                continue
+            references = entry.setdefault("references", [])
+            record = {
+                "kind": kind,
+                "symbol": symbol,
+                "formId": usage.get("formId") or entry.get("formId"),
+                "rawFormId": usage.get("rawFormId", entry.get("rawFormId")),
+            }
+            if record not in references:
+                references.append(record)
+            break
 
 
 def _decorate_result(result: dict[str, Any], report: dict[str, Any]) -> dict[str, Any]:
