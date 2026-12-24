@@ -111,6 +111,16 @@ from .worldspaces import (
     create_worldspace,
     worldspace_create,
 )
+from .doors import (
+    DOOR_SIGNATURE,
+    DoorAuthoringError,
+    create_door,
+    decode_xtel,
+    door_create,
+    door_link,
+    encode_xtel,
+    link_doors,
+)
 from .reference_place import (
     ReferencePlaceError,
     build_reference_subrecords,
@@ -264,6 +274,14 @@ __all__ = [
     "CellCreateError",
     "CellOverrideError",
     "CellCloneError",
+    "DoorAuthoringError",
+    "DOOR_SIGNATURE",
+    "create_door",
+    "decode_xtel",
+    "door_create",
+    "door_link",
+    "encode_xtel",
+    "link_doors",
     "ReferencePlaceError",
     "NpcCreateError",
     "PackageAuthoringError",
