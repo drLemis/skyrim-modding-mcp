@@ -60,6 +60,11 @@ from .records import (
     parse_subrecords,
     record_delete,
 )
+from .field_edit import (
+    RAW_PAYLOAD_ENCODINGS,
+    RecordEditError,
+    record_edit,
+)
 from .store import (
     create_backup,
     delete_plan,
@@ -87,6 +92,8 @@ __all__ = [
     "PlanStateError",
     "StaleFileError",
     "OFFICIAL_MASTERS",
+    "RAW_PAYLOAD_ENCODINGS",
+    "RecordEditError",
     "ParsedPlugin",
     "RawGroup",
     "RawRecord",
@@ -122,6 +129,7 @@ __all__ = [
     "plan_dir",
     "plan_target_bytes",
     "preview_plan",
+    "record_edit",
     "register_preview_helper",
     "register_validator",
     "resolve_target_path",
