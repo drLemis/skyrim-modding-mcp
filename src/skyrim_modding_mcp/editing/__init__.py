@@ -155,6 +155,15 @@ from .vmad_edit import (
     encode_vmad,
     vmad_edit,
 )
+from .packages import (
+    PackageAuthoringError,
+    create_package,
+    edit_package,
+    link_package,
+    package_create,
+    package_edit,
+    package_link,
+)
 from .strings import (
     StringEditError,
     edit_string,
@@ -211,6 +220,13 @@ __all__ = [
     "CellCreateError",
     "ReferencePlaceError",
     "NpcCreateError",
+    "PackageAuthoringError",
+    "create_package",
+    "edit_package",
+    "link_package",
+    "package_create",
+    "package_edit",
+    "package_link",
     "DialogueAuthoringError",
     "WorldspaceCreateError",
     "LandscapeError",
