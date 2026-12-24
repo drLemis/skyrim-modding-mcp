@@ -65,6 +65,10 @@ PLACED_FORMID_LAYOUTS: dict[bytes, tuple[int, ...]] = {
     b"XEMI": (0,),
     b"XMBR": (0,),
     b"XEZN": (0,),
+    b"XLRT": (0,),
+    b"XLCN": (0,),
+    b"XLIB": (0,),
+    b"XNDP": (0,),
 }
 
 CELL_FORMID_LAYOUTS: dict[bytes, tuple[int, ...]] = {
@@ -76,6 +80,8 @@ CELL_FORMID_LAYOUTS: dict[bytes, tuple[int, ...]] = {
     b"XEZN": (0,),
     b"XCMO": (0,),
     b"XCAS": (0,),
+    b"XCCM": (0,),
+    b"XILL": (0,),
 }
 
 PLACED_SAFE_SUBRECORDS = frozenset(
@@ -91,6 +97,9 @@ PLACED_SAFE_SUBRECORDS = frozenset(
         b"XLOD",
         b"XRGB",
         b"XSED",
+        b"XLIG",
+        b"XRGD",
+        b"XLCM",
     }
 )
 
@@ -115,6 +124,10 @@ PLACED_FORMID_ROLES = {
     (b"XEMI", 0): "emittance",
     (b"XMBR", 0): "multiBoundReference",
     (b"XEZN", 0): "encounterZone",
+    (b"XLRT", 0): "locationRefType",
+    (b"XLCN", 0): "location",
+    (b"XLIB", 0): "leveledItemBase",
+    (b"XNDP", 0): "navmeshDoorLink",
 }
 
 CELL_FORMID_ROLES = {
@@ -126,6 +139,8 @@ CELL_FORMID_ROLES = {
     (b"XEZN", 0): "encounterZone",
     (b"XCMO", 0): "musicType",
     (b"XCAS", 0): "acousticSpace",
+    (b"XCCM", 0): "climate",
+    (b"XILL", 0): "illumination",
 }
 
 GROUP_NAMES = {
@@ -1174,7 +1189,14 @@ def _verify_reference_snapshot(
                 raw = struct.unpack("<f", struct.pack("<f", float(rotation[axis])))[0]
                 expected = math.degrees(raw)
                 try:
-                    if decoded is None or abs(float(decoded) - expected) > 1e-3 + 1e-4 * abs(expected):
+                    if decoded is None:
+                        raise ValueError
+                    actual = float(decoded)
+                    if not math.isfinite(actual):
+                        raise ValueError
+                    delta = (actual - expected + 180.0) % 360.0 - 180.0
+                    tolerance = 1e-3 + 1e-4 * abs(expected)
+                    if abs(delta) > tolerance:
                         raise ValueError
                 except (TypeError, ValueError) as exc:
                     raise _error(
@@ -1477,6 +1499,9 @@ def clone_cell(
         )
 
         localized = bool(_new_records._plugin_flags(base_plugin) & _cells.LOCALIZED_FLAG)
+        source_localized = bool(
+            _new_records._plugin_flags(source_plugin_parsed) & _cells.LOCALIZED_FLAG
+        )
         if editor_id is not None:
             clean_editor_id = _new_records._normalize_editor_id(editor_id)
         else:
@@ -1497,6 +1522,12 @@ def clone_cell(
             override_report["name"] = (
                 name if isinstance(name, str) else int(name)
             )
+        elif source_localized != localized and any(
+            signature == b"FULL" for signature, _payload in cell_subrecords
+        ):
+            # FULL changes between a localized string table ID and raw text.
+            # Drop a mismatched template name unless the caller supplies one.
+            override_report["droppedFields"] = ["FULL"]
         if flags is not None:
             clean_flags = _cells._normalize_flags(flags, interior=True)
             override_payloads[b"DATA"] = struct.pack("<H", clean_flags)
@@ -1954,6 +1985,12 @@ def clone_cell(
             record_signature="CELL",
             record_editor_id=clean_editor_id,
         )
+        if name is None and source_localized != localized:
+            cell_remapped_subrecords = [
+                (signature, payload)
+                for signature, payload in cell_remapped_subrecords
+                if signature != b"FULL"
+            ]
         for field_name, lookup in override_ref_lookups.items():
             origin_name = str(lookup.get("origin") or "")
             object_id = int(lookup.get("objectId") or 0) & 0xFFFFFF
