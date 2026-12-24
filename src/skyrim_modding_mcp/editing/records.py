@@ -32,6 +32,38 @@ COMPRESSED_FLAG = 0x00040000
 FORMID_GROUP_TYPES = frozenset({1, 6, 7, 8, 9, 10})
 TEXT_SUBRECORDS = frozenset({b"EDID", b"FULL", b"MODL", b"ICON"})
 PREVIEW_RECORD_LIMIT = 50
+# Skyrim loads top-level record groups in canonical form-type order. Records in
+# groups that appear before CELL/WRLD (such as CONT and DOOR) must be written
+# before cells so references inside cells can resolve bases defined in the same
+# plugin.
+TOP_LEVEL_GROUP_ORDER = (
+    "GMST", "KYWD", "LCRT", "AACT", "TXST", "GLOB", "CLAS", "FACT", "HDPT",
+    "HAIR", "EYES", "RACE", "SOUN", "ASPC", "MGEF", "SCPT", "LTEX", "ENCH",
+    "SPEL", "SCRL", "ACTI", "TACT", "ARMO", "BOOK", "CONT", "DOOR", "INGR",
+    "LIGH", "MISC", "APPA", "STAT", "SCOL", "MSTT", "PWAT", "GRAS", "TREE",
+    "CLDC", "FLOR", "FURN", "WEAP", "AMMO", "NPC_", "LVLN", "KEYM", "ALCH",
+    "IDLM", "COBJ", "PROJ", "HAZD", "SLGM", "LVLI", "WTHR", "CLMT", "SPGD",
+    "RFCT", "REGN", "NAVI", "CELL", "WRLD", "DIAL", "QUST", "IDLE", "PACK",
+    "CSTY", "LSCR", "LVSP", "ANIO", "WATR", "EFSH", "EXPL", "DEBR", "IMGS",
+    "IMAD", "FLST", "PERK", "BPTD", "ADDN", "AVIF", "CAMS", "CPTH", "VTYP",
+    "MATT", "IPCT", "IPDS", "ARMA", "ECZN", "LCTN", "MESG", "RGDL", "DOBJ",
+    "LGTM", "MUSC", "FSTP", "FSTS", "SMBN", "SMQN", "SMEN", "DLBR", "MUST",
+    "DLVW", "WOOP", "SHOU", "EQUP", "RELA", "SCEN", "ASTP", "OTFT", "ARTO",
+    "MATO", "MOVT", "SNDR", "DUAL", "SNCT", "SOPM", "COLL", "CLFM", "REVB",
+)
+_TOP_LEVEL_GROUP_RANK = {
+    signature.encode("ascii"): index
+    for index, signature in enumerate(TOP_LEVEL_GROUP_ORDER)
+}
+
+
+def _top_level_sort_key(node: RawRecord | RawGroup) -> tuple[int, int, bytes]:
+    if isinstance(node, RawGroup):
+        rank = _TOP_LEVEL_GROUP_RANK.get(node.label)
+        if rank is not None:
+            return (0, rank, b"")
+        return (1, 0, bytes(node.label))
+    return (2, 0, bytes(node.signature))
 
 
 @dataclass
@@ -113,7 +145,10 @@ class ParsedPlugin:
             + self.header_attrs
             + subdata
         )
-        body = b"".join(child.to_bytes() for child in self.children)
+        body = b"".join(
+            child.to_bytes()
+            for child in sorted(self.children, key=_top_level_sort_key)
+        )
         return header + body
 
 
