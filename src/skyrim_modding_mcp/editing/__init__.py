@@ -119,6 +119,11 @@ from .landscapes import (
     landscape_create,
     landscape_edit,
 )
+from .npcs import (
+    NpcCreateError,
+    create_npc,
+    npc_create,
+)
 from .vmad_edit import (
     SUPPORTED_OPERATIONS as VMAD_OPERATIONS,
     VmadEditError,
@@ -181,6 +186,7 @@ __all__ = [
     "ValidationFailedError",
     "CellCreateError",
     "ReferencePlaceError",
+    "NpcCreateError",
     "WorldspaceCreateError",
     "LandscapeError",
     "DEFAULT_LAND_FLAGS",
@@ -194,8 +200,10 @@ __all__ = [
     "build_worldspace_subrecords",
     "cell_create",
     "create_cell",
+    "create_npc",
     "copy_record_override",
     "container_create",
+    "npc_create",
     "container_edit",
     "create_record",
     "leveled_list_create",
