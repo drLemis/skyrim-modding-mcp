@@ -109,6 +109,16 @@ from .reference_place import (
     place_reference,
     reference_place,
 )
+from .landscapes import (
+    DEFAULT_LAND_FLAGS,
+    GRID_SIZE,
+    SAMPLE_COUNT,
+    LandscapeError,
+    create_landscape,
+    edit_landscape,
+    landscape_create,
+    landscape_edit,
+)
 from .vmad_edit import (
     SUPPORTED_OPERATIONS as VMAD_OPERATIONS,
     VmadEditError,
@@ -172,6 +182,10 @@ __all__ = [
     "CellCreateError",
     "ReferencePlaceError",
     "WorldspaceCreateError",
+    "LandscapeError",
+    "DEFAULT_LAND_FLAGS",
+    "GRID_SIZE",
+    "SAMPLE_COUNT",
     "allocate_local_form_id",
     "append_plan_step",
     "apply_plan",
@@ -203,6 +217,10 @@ __all__ = [
     "create_backup",
     "create_plan",
     "create_plugin",
+    "create_landscape",
+    "edit_landscape",
+    "landscape_create",
+    "landscape_edit",
     "create_worldspace",
     "delete_plan",
     "discard_plan",
