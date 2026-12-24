@@ -290,13 +290,17 @@ def _build_record_payload(subrecords: list[tuple[bytes, bytes]]) -> bytes:
     parts: list[bytes] = []
     for signature, payload in subrecords:
         if len(payload) > MAX_SUBRECORD_BYTES:
-            raise _error(
-                f"Subrecord {signature.decode('ascii', 'replace')} payload is larger "
-                f"than {MAX_SUBRECORD_BYTES} bytes.",
-                "invalid_subrecord",
-                signature=signature.decode("ascii", "replace"),
-                size=len(payload),
+            # Extended subrecord layout: XXXX carries the real 32-bit length,
+            # then the named subrecord has a zero 16-bit size and raw payload.
+            parts.append(
+                b"XXXX"
+                + struct.pack("<H", 4)
+                + struct.pack("<I", len(payload))
+                + signature
+                + struct.pack("<H", 0)
+                + payload
             )
+            continue
         parts.append(signature + struct.pack("<H", len(payload)) + payload)
     return b"".join(parts)
 
