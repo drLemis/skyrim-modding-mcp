@@ -14,6 +14,7 @@ import json
 import math
 import struct
 import zlib
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -2327,6 +2328,97 @@ def _vmad_summary(parsed: dict[str, Any]) -> dict[str, Any]:
 # --- Plugin rewrite and plan composition ----------------------------------
 
 
+_SCHEMA_SUBRECORD_SIGNATURES: dict[str, bytes] = {
+    "Editor ID": b"EDID",
+    "Virtual Machine Adapter": b"VMAD",
+}
+_VMAD_SCHEMA_NAME = "Virtual Machine Adapter"
+_FALLBACK_VMAD_PREDECESSORS: tuple[bytes, ...] = (b"EDID",)
+
+
+@lru_cache(maxsize=256)
+def _schema_vmad_predecessors(record_type: str) -> tuple[bytes, ...] | None:
+    """Return subrecord signatures that precede VMAD in the bethkit schema.
+
+    The schema exposes ordered root subrecord nodes by name. Returning None
+    lets callers use the safe Editor ID fallback when the record type is not
+    covered, the schema cannot be loaded, or a predecessor has no signature
+    mapping.
+    """
+    signature = str(record_type or "").strip().upper()
+    if not signature:
+        return None
+    try:
+        import bethkit as bk
+    except Exception:
+        return None
+    catalog = None
+    package = None
+    try:
+        catalog = bk.SchemaCatalog.embedded()
+        package = catalog.package(bk.Game.SKYRIM_SE)
+        graph = package.graph()
+        record = next(
+            (
+                item
+                for item in graph.records
+                if bytes(item.signature).decode("ascii", "replace").upper()
+                == signature
+            ),
+            None,
+        )
+        if record is None:
+            return None
+        children = tuple(record.root.children or ())
+        vmad_index = next(
+            (
+                index
+                for index, child in enumerate(children)
+                if str(getattr(child, "name", "") or "") == _VMAD_SCHEMA_NAME
+            ),
+            None,
+        )
+        if vmad_index is None:
+            return None
+        predecessors: list[bytes] = []
+        for child in children[:vmad_index]:
+            name = str(getattr(child, "name", "") or "")
+            subrecord_signature = _SCHEMA_SUBRECORD_SIGNATURES.get(name)
+            if subrecord_signature is None:
+                return None
+            predecessors.append(subrecord_signature)
+        return tuple(predecessors)
+    except Exception:
+        return None
+    finally:
+        for item in (package, catalog):
+            if item is not None:
+                try:
+                    item.close()
+                except Exception:
+                    pass
+
+
+def _vmad_insert_index(
+    subrecords: list[tuple[bytes, bytes]],
+    record_type: str,
+) -> int:
+    """Choose the insertion index for a newly added VMAD subrecord."""
+    predecessors = _schema_vmad_predecessors(record_type)
+    if predecessors is None:
+        predecessors = _FALLBACK_VMAD_PREDECESSORS
+    last_predecessor: int | None = None
+    for predecessor in predecessors:
+        for index, (sub_signature, _payload) in enumerate(subrecords):
+            if sub_signature == predecessor:
+                last_predecessor = (
+                    index if last_predecessor is None else max(last_predecessor, index)
+                )
+    if last_predecessor is not None:
+        return last_predecessor + 1
+    return 0
+
+
 def _find_raw_record(
     plugin: _records.ParsedPlugin,
     raw_form_id: int,
@@ -2384,7 +2476,8 @@ def _rewrite_vmad_subrecord(
                 formId=hex32(raw_form_id),
                 occurrence=occurrence,
             )
-        subrecords.append((b"VMAD", new_vmad))
+        insert_at = _vmad_insert_index(subrecords, signature)
+        subrecords.insert(insert_at, (b"VMAD", new_vmad))
     else:
         if occurrence >= len(indices):
             raise _error(

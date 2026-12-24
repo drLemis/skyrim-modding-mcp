@@ -1034,8 +1034,9 @@ def test_add_script_creates_vmad_when_record_has_none(target: Path) -> None:
     assert parsed["scripts"][0]["name"] == "NewQuestScript"
     assert parsed["scripts"][0]["properties"][0]["value"] == 15
     after = _subrecords(target, 0x0100080A)
-    assert [sig for sig, _ in after[: len(before)]] == [sig for sig, _ in before]
-    assert after[-1][0] == b"VMAD"
+    assert after[0] == before[0]
+    assert after[1][0] == b"VMAD"
+    assert after[2:] == before[1:]
 
 
 def test_malformed_and_unsupported_vmad_errors_write_nothing(target: Path) -> None:
