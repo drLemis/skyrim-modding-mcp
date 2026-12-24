@@ -795,6 +795,11 @@ def create_record(
     workspace: str | Path | None = None,
     resolve_form_id: Callable[[Any], Any] | None = None,
     lookup_record: Callable[[Any], Any] | None = None,
+    _extra_groups: Callable[[int], list[_records.RawGroup]] | None = None,
+    _template_specs_builder: Callable[
+        [list[tuple[bytes, bytes]]], list[tuple[str, Any]]
+    ]
+    | None = None,
 ) -> dict[str, Any]:
     """Create a new local record from a template or raw subrecord list.
 
@@ -1024,10 +1029,24 @@ def create_record(
                 attempt_symbols, usage_list
             )
             try:
+                specs_to_resolve: list[dict[str, Any]] | None = None
                 if template_info is not None:
-                    raw_subrecords = list(template_info["subrecords"])
+                    if _template_specs_builder is not None:
+                        built_specs = _template_specs_builder(
+                            list(template_info["subrecords"])
+                        )
+                        specs_to_resolve = _normalize_subrecords(
+                            [
+                                {"signature": signature, "payload": payload}
+                                for signature, payload in built_specs
+                            ]
+                        )
+                    else:
+                        raw_subrecords = list(template_info["subrecords"])
                 else:
                     assert subrecord_specs is not None
+                    specs_to_resolve = subrecord_specs
+                if specs_to_resolve is not None:
                     # Resolve raw FormID payloads against the base draft with final masters.
                     working_draft_bytes = _records.ParsedPlugin.to_bytes(working)
                     resolver_plugin = _field_edit._open_plugin(
@@ -1048,7 +1067,7 @@ def create_record(
                             return raw
 
                         raw_subrecords = _resolve_subrecord_specs(
-                            subrecord_specs, raw_payload_resolver
+                            specs_to_resolve, raw_payload_resolver
                         )
                     finally:
                         resolver_plugin.close()
@@ -1068,6 +1087,8 @@ def create_record(
                     rest=b"\x00" * 8,
                 )
                 group.children.append(new_record)
+                if _extra_groups is not None:
+                    group.children.extend(_extra_groups(new_raw_form_id))
                 _records._set_num_records(working)
                 draft_bytes = working.to_bytes()
                 try:
