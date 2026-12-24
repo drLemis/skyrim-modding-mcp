@@ -29,6 +29,7 @@ PLUGIN_EXTENSIONS = {".esp": "esp", ".esm": "esm", ".esl": "esl"}
 TES4_FLAG_ESM = 0x00000001
 TES4_FLAG_LOCALIZED = 0x00000080
 TES4_FLAG_LIGHT = 0x00000200
+SKYRIM_SE_HEDR_VERSION = 1.71
 OFFICIAL_MASTERS = frozenset(
     name.lower() for name in (*config.CANONICAL_MASTERS, "_ResourcePack.esm")
 )
@@ -324,6 +325,25 @@ def _patch_tes4_flags(
     return bytes(buf)
 
 
+def _read_tes4_hedr_version(data: bytes) -> float | None:
+    if len(data) < 24 or data[:4] != b"TES4":
+        return None
+    header_size = struct.unpack_from("<I", data, 4)[0]
+    end = min(len(data), 24 + header_size)
+    pos = 24
+    while pos + 6 <= end:
+        signature = data[pos : pos + 4]
+        size = struct.unpack_from("<H", data, pos + 4)[0]
+        payload_start = pos + 6
+        payload_end = payload_start + size
+        if payload_end > end:
+            return None
+        if signature == b"HEDR" and size >= 4:
+            return float(struct.unpack_from("<f", data, payload_start)[0])
+        pos = payload_end
+    return None
+
+
 def _flag_names(flags: int) -> list[str]:
     names: list[str] = []
     if flags & TES4_FLAG_ESM:
@@ -341,6 +361,7 @@ def inspect_plugin_bytes(data: bytes, *, name: str | None = None) -> dict[str, A
 
     raw = bytes(data)
     flags = _read_tes4_flags(raw)
+    hedr_version = _read_tes4_hedr_version(raw)
     try:
         with bk.Plugin.from_bytes(raw, bk.Game.SKYRIM_SE, name=name) as plugin:
             masters = [str(master) for master in (plugin.masters or [])]
@@ -366,6 +387,7 @@ def inspect_plugin_bytes(data: bytes, *, name: str | None = None) -> dict[str, A
         "localized": localized,
         "flags": flags,
         "flagNames": _flag_names(flags),
+        "hedrVersion": hedr_version,
         "esm": bool(flags & TES4_FLAG_ESM),
         "light": bool(flags & TES4_FLAG_LIGHT),
         "pluginKind": kind_value,
@@ -411,7 +433,9 @@ def build_plugin_bytes(
     clean_description = _validate_description(description)
     flags = _resolve_flags(kind_key, light=light, localized=localized)
 
-    with bk.PluginWriter(bk.Game.SKYRIM_SE) as writer:
+    with bk.PluginWriter(
+        bk.Game.SKYRIM_SE, hedr_version=SKYRIM_SE_HEDR_VERSION
+    ) as writer:
         for master in clean_masters:
             writer.add_master(master)
         if clean_description:
@@ -422,6 +446,16 @@ def build_plugin_bytes(
 
     patched = _patch_tes4_flags(raw, **flags)
     info = inspect_plugin_bytes(patched, name=clean_name)
+    if (
+        info["hedrVersion"] is None
+        or abs(float(info["hedrVersion"]) - SKYRIM_SE_HEDR_VERSION) > 0.005
+    ):
+        raise PluginError(
+            "Created plugin reopened with an unexpected HEDR version.",
+            code="invalid_plugin",
+            expected=SKYRIM_SE_HEDR_VERSION,
+            actual=info.get("hedrVersion"),
+        )
     if info["masters"] != clean_masters:
         raise PluginError(
             "Created plugin reopened with unexpected masters.",
