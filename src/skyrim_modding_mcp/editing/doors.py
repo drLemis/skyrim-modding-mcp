@@ -32,7 +32,8 @@ REFR_SIGNATURE = "REFR"
 CELL_SIGNATURE = "CELL"
 PERSISTENT_FLAG = 0x400
 DATA_SIZE = 24
-XTEL_SIZE = 28
+XTEL_SIZE = 32
+XTEL_LEGACY_SIZE = 28
 CELL_CHILDREN_GROUP_TYPE = 6
 PERSISTENT_CHILDREN_GROUP_TYPE = 8
 TEMPORARY_CHILDREN_GROUP_TYPE = 9
@@ -150,15 +151,33 @@ def _scale_value(value: Any, label: str = "scale") -> float:
     return number
 
 
+def _xtel_flags_value(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _error(
+            "XTEL teleport flags must be a 32-bit integer.",
+            "invalid_xtel",
+            field="flags",
+        )
+    if not 0 <= value <= 0xFFFFFFFF:
+        raise _error(
+            "XTEL teleport flags must fit in 32 bits.",
+            "invalid_xtel",
+            field="flags",
+        )
+    return value
+
+
 def encode_xtel(
     destination_form_id: int,
     destination_position: Any,
     destination_rotation: Any = None,
+    flags: int = 0,
 ) -> bytes:
-    """Encode a 28-byte REFR XTEL payload.
+    """Encode a 32-byte REFR XTEL payload.
 
     Layout: destination door raw FormID (uint32), destination position
-    x/y/z (3 floats), and destination rotation x/y/z (3 floats).
+    x/y/z (3 floats), destination rotation x/y/z (3 floats), and
+    teleport flags (uint32).
     """
     if isinstance(destination_form_id, bool) or not isinstance(destination_form_id, int):
         raise _error(
@@ -182,8 +201,9 @@ def encode_xtel(
         allow_partial=True,
     ) or {"x": 0.0, "y": 0.0, "z": 0.0}
     assert position is not None
+    teleport_flags = _xtel_flags_value(flags)
     return struct.pack(
-        "<I6f",
+        "<I6fI",
         destination_form_id & 0xFFFFFFFF,
         position["x"],
         position["y"],
@@ -191,24 +211,36 @@ def encode_xtel(
         rotation["x"],
         rotation["y"],
         rotation["z"],
+        teleport_flags,
     )
 
 
 def decode_xtel(payload: bytes) -> dict[str, Any]:
-    """Decode a 28-byte REFR XTEL payload into FormID and transforms."""
+    """Decode a 32-byte REFR XTEL payload into FormID, transforms, and flags."""
     raw = bytes(payload)
     if len(raw) != XTEL_SIZE:
+        if len(raw) == XTEL_LEGACY_SIZE:
+            raise _error(
+                "XTEL payload is the legacy 28-byte layout without teleport flags; "
+                f"expected the {XTEL_SIZE}-byte Skyrim schema payload.",
+                "invalid_xtel",
+                size=len(raw),
+                expectedSize=XTEL_SIZE,
+                legacySize=XTEL_LEGACY_SIZE,
+            )
         raise _error(
             f"XTEL payload must be {XTEL_SIZE} bytes, got {len(raw)}.",
             "invalid_xtel",
             size=len(raw),
+            expectedSize=XTEL_SIZE,
         )
-    dest, px, py, pz, rx, ry, rz = struct.unpack("<I6f", raw)
+    dest, px, py, pz, rx, ry, rz, teleport_flags = struct.unpack("<I6fI", raw)
     return {
         "formId": hex32(dest),
         "rawFormId": dest,
         "position": {"x": px, "y": py, "z": pz},
         "rotation": {"x": rx, "y": ry, "z": rz},
+        "flags": teleport_flags,
     }
 
 
@@ -470,6 +502,7 @@ _SIDE_FLAT_KEYS = (
     ("rotation", "rotation"),
     ("destinationPosition", "destination_position"),
     ("destinationRotation", "destination_rotation"),
+    ("teleportFlags", "teleport_flags"),
     ("persistent", "persistent"),
     ("editorId", "editor_id"),
     ("formId", "form_id"),
@@ -572,6 +605,7 @@ def _build_side_spec(
         required=False,
         allow_partial=True,
     )
+    teleport_flags = _xtel_flags_value(values.get("teleport_flags", 0))
     return {
         "role": role,
         "cellRef": cell,
@@ -584,6 +618,7 @@ def _build_side_spec(
         "symbol": symbol,
         "destinationPosition": destination_position,
         "destinationRotation": destination_rotation,
+        "teleportFlags": teleport_flags,
         "dataBytes": _data_bytes(position, rotation),
     }
 
@@ -885,6 +920,7 @@ def _patch_xtel_records(
             int(patch["destinationRawFormId"]),
             patch["destinationPosition"],
             patch["destinationRotation"],
+            flags=int(patch.get("destinationFlags", 0)),
         )
         indices = [
             index
@@ -1022,6 +1058,7 @@ def _verify_door_draft(
             int(expected["destinationRawFormId"]),
             expected["destinationPosition"],
             expected["destinationRotation"],
+            flags=int(expected.get("destinationFlags", 0)),
         )
         actual_xtel = tree_map.get(b"XTEL")
         if actual_xtel != expected_xtel:
@@ -1127,65 +1164,86 @@ def _verify_door_draft(
         import bethkit as bk
 
         with bk.Plugin.from_bytes(draft, bk.Game.SKYRIM_SE, name=target_name) as plugin:
-            if base_expectation is not None:
-                base_raw = int(base_expectation["rawFormId"])
-                reopened_base = plugin.find_record(base_raw)
-                if reopened_base is None or bytes(reopened_base.signature) != DOOR_SIGNATURE_BYTES:
+            catalog = bk.SchemaCatalog.embedded()
+            package = catalog.package(bk.Game.SKYRIM_SE)
+            context = bk.SemanticContext(package)
+            try:
+                if base_expectation is not None:
+                    base_raw = int(base_expectation["rawFormId"])
+                    reopened_base = plugin.find_record(base_raw)
+                    if reopened_base is None or bytes(reopened_base.signature) != DOOR_SIGNATURE_BYTES:
+                        fail(
+                            "bethkit could not reopen the created DOOR base record.",
+                            formId=hex32(base_raw),
+                        )
+                for expected in ref_expectations:
+                    raw = int(expected["rawFormId"])
+                    reopened = plugin.find_record(raw)
+                    if reopened is None or bytes(reopened.signature) != REFR_SIGNATURE_BYTES:
+                        fail(
+                            "bethkit could not reopen a door REFR record.",
+                            formId=hex32(raw),
+                        )
+                    opened_subrecords = {
+                        bytes(reopened.subrecord_at(index).signature): bytes(
+                            reopened.subrecord_at(index).raw_bytes
+                        )
+                        for index in range(reopened.subrecord_count())
+                    }
+                    if opened_subrecords.get(b"XTEL") is None:
+                        fail(
+                            "bethkit reopened a door reference without XTEL.",
+                            formId=hex32(raw),
+                        )
+                    if opened_subrecords.get(b"NAME") != struct.pack(
+                        "<I", int(expected["baseRawFormId"])
+                    ):
+                        fail(
+                            "bethkit reopened a door reference with an unexpected NAME.",
+                            formId=hex32(raw),
+                        )
+                    expected_xtel = encode_xtel(
+                        int(expected["destinationRawFormId"]),
+                        expected["destinationPosition"],
+                        expected["destinationRotation"],
+                        flags=int(expected.get("destinationFlags", 0)),
+                    )
+                    if opened_subrecords.get(b"XTEL") != expected_xtel:
+                        fail(
+                            "bethkit reopened a door reference with an unexpected XTEL payload.",
+                            formId=hex32(raw),
+                        )
+                    validation = context.validate(
+                        reopened, localized=plugin.is_localized
+                    )
+                    if getattr(validation, "has_errors", False):
+                        fail(
+                            "bethkit schema validation reported errors for a door REFR record.",
+                            formId=hex32(raw),
+                            diagnostics=[
+                                str(item)
+                                for item in getattr(validation, "diagnostics", ())
+                            ],
+                        )
+                    expected_data = _data_bytes(
+                        expected["position"], expected["rotation"]
+                    )
+                    if opened_subrecords.get(b"DATA") != expected_data:
+                        fail(
+                            "bethkit reopened a door reference with unexpected DATA.",
+                            formId=hex32(raw),
+                        )
+                masters_after = [str(item) for item in (plugin.masters or [])]
+                if masters_after != list(expected_masters):
                     fail(
-                        "bethkit could not reopen the created DOOR base record.",
-                        formId=hex32(base_raw),
+                        "bethkit reopened the plugin with an unexpected master list.",
+                        expectedMasters=list(expected_masters),
+                        actualMasters=masters_after,
                     )
-            for expected in ref_expectations:
-                raw = int(expected["rawFormId"])
-                reopened = plugin.find_record(raw)
-                if reopened is None or bytes(reopened.signature) != REFR_SIGNATURE_BYTES:
-                    fail(
-                        "bethkit could not reopen a door REFR record.",
-                        formId=hex32(raw),
-                    )
-                opened_subrecords = {
-                    bytes(reopened.subrecord_at(index).signature): bytes(
-                        reopened.subrecord_at(index).raw_bytes
-                    )
-                    for index in range(reopened.subrecord_count())
-                }
-                if opened_subrecords.get(b"XTEL") is None:
-                    fail(
-                        "bethkit reopened a door reference without XTEL.",
-                        formId=hex32(raw),
-                    )
-                if opened_subrecords.get(b"NAME") != struct.pack(
-                    "<I", int(expected["baseRawFormId"])
-                ):
-                    fail(
-                        "bethkit reopened a door reference with an unexpected NAME.",
-                        formId=hex32(raw),
-                    )
-                expected_xtel = encode_xtel(
-                    int(expected["destinationRawFormId"]),
-                    expected["destinationPosition"],
-                    expected["destinationRotation"],
-                )
-                if opened_subrecords.get(b"XTEL") != expected_xtel:
-                    fail(
-                        "bethkit reopened a door reference with an unexpected XTEL payload.",
-                        formId=hex32(raw),
-                    )
-                expected_data = _data_bytes(
-                    expected["position"], expected["rotation"]
-                )
-                if opened_subrecords.get(b"DATA") != expected_data:
-                    fail(
-                        "bethkit reopened a door reference with unexpected DATA.",
-                        formId=hex32(raw),
-                    )
-            masters_after = [str(item) for item in (plugin.masters or [])]
-            if masters_after != list(expected_masters):
-                fail(
-                    "bethkit reopened the plugin with an unexpected master list.",
-                    expectedMasters=list(expected_masters),
-                    actualMasters=masters_after,
-                )
+            finally:
+                context.close()
+                package.close()
+                catalog.close()
     except EditingError:
         raise
     except Exception as exc:
@@ -1204,9 +1262,11 @@ def _verify_door_draft(
         "referencesFound": [hex32(int(item["rawFormId"])) for item in ref_expectations],
         "groupPlacementVerified": True,
         "xtelVerified": True,
+        "xtelFlagsVerified": True,
         "positionsRotationsVerified": True,
         "reciprocalLinksVerified": reciprocal,
         "preservedSubrecords": True if preserve_before is not None else None,
+        "schemaValidated": True,
     }
 
 
@@ -1277,6 +1337,7 @@ def _make_ref_expectation(
         "destinationRawFormId": other_raw,
         "destinationPosition": side["destinationPosition"],
         "destinationRotation": side["destinationRotation"],
+        "destinationFlags": int(side.get("teleportFlags", 0)),
     }
 
 
@@ -1289,10 +1350,12 @@ def _side_report(
 ) -> dict[str, Any]:
     cell_info = _cell_reference_info(expectation["cell"], final_masters, target_name)
     cell_info["interior"] = seed.get("seedCell", {}).get("interior", cell_info.get("interior"))
+    destination_flags = int(expectation.get("destinationFlags", 0))
     dest_hex = encode_xtel(
         int(expectation["destinationRawFormId"]),
         expectation["destinationPosition"],
         expectation["destinationRotation"],
+        flags=destination_flags,
     ).hex()
     group_type = (
         PERSISTENT_CHILDREN_GROUP_TYPE
@@ -1327,7 +1390,9 @@ def _side_report(
             "destinationRawFormId": int(expectation["destinationRawFormId"]),
             "destinationPosition": dict(expectation["destinationPosition"]),
             "destinationRotation": dict(expectation["destinationRotation"]),
+            "flags": destination_flags,
             "payloadHex": dest_hex,
+            "size": XTEL_SIZE,
         },
         "xtelHex": dest_hex,
         "group": {
@@ -1411,7 +1476,7 @@ def create_door(
     The DOOR base is cloned from a DOOR template or built from raw subrecords.
     When exterior and interior reference specs are supplied, two persistent
     REFR records are placed in the target cells with NAME pointing at the new
-    DOOR base and reciprocal 28-byte XTEL payloads linking the two references.
+    DOOR base and reciprocal 32-byte XTEL payloads linking the two references.
     The default returns a pending plan preview and writes nothing. Apply the
     plan once with ``apply=True``.
     """
@@ -1663,12 +1728,14 @@ def create_door(
                             "destinationRawFormId": interior_raw,
                             "destinationPosition": exterior_spec["destinationPosition"],
                             "destinationRotation": exterior_spec["destinationRotation"],
+                            "destinationFlags": exterior_spec.get("teleportFlags", 0),
                         },
                         {
                             "rawFormId": interior_raw,
                             "destinationRawFormId": exterior_raw,
                             "destinationPosition": interior_spec["destinationPosition"],
                             "destinationRotation": interior_spec["destinationRotation"],
+                            "destinationFlags": interior_spec.get("teleportFlags", 0),
                         },
                     ],
                 )
@@ -2042,14 +2109,15 @@ def _door_reference_base_info(
 
 def _inspect_existing_xtel(
     record: _records.RawRecord,
-) -> tuple[bool, int | None, bytes | None]:
+) -> tuple[bool, int | None, bytes | None, int | None]:
     subrecords = _records._record_subrecords(record)
     for signature, payload in subrecords:
         if signature == b"XTEL":
-            if len(payload) < 4:
-                return True, None, payload
-            return True, struct.unpack_from("<I", payload, 0)[0] & 0xFFFFFFFF, payload
-    return False, None, None
+            if len(payload) != XTEL_SIZE:
+                return True, None, payload, None
+            decoded = decode_xtel(payload)
+            return True, int(decoded["rawFormId"]), payload, int(decoded["flags"])
+    return False, None, None, None
 
 
 def link_doors(
@@ -2257,12 +2325,18 @@ def link_doors(
             if b"DATA" in b_data_map
             else None
         )
-        a_existing, a_existing_dest, a_existing_payload = _inspect_existing_xtel(
-            a_record
-        )
-        b_existing, b_existing_dest, b_existing_payload = _inspect_existing_xtel(
-            b_record
-        )
+        (
+            a_existing,
+            a_existing_dest,
+            a_existing_payload,
+            a_existing_flags,
+        ) = _inspect_existing_xtel(a_record)
+        (
+            b_existing,
+            b_existing_dest,
+            b_existing_payload,
+            b_existing_flags,
+        ) = _inspect_existing_xtel(b_record)
         for label, raw, existing, dest, other_raw, payload in (
             ("door_a", a_raw, a_existing, a_existing_dest, b_raw, a_existing_payload),
             ("door_b", b_raw, b_existing, b_existing_dest, a_raw, b_existing_payload),
@@ -2272,11 +2346,12 @@ def link_doors(
             if dest is None:
                 if not replace:
                     raise _error(
-                        f"{label} {hex32(raw)} has a malformed existing XTEL payload; pass replace=True to overwrite it.",
+                        f"{label} {hex32(raw)} has a malformed or legacy 28-byte XTEL payload; pass replace=True to overwrite it.",
                         "invalid_existing_xtel",
                         field=label,
                         formId=hex32(raw),
                         payloadHex=payload.hex() if payload is not None else None,
+                        payloadSize=len(payload) if payload is not None else None,
                     )
                 continue
             if dest != other_raw and not replace:
@@ -2288,6 +2363,12 @@ def link_doors(
                     currentDestination=hex32(dest),
                     requestedDestination=hex32(other_raw),
                 )
+        a_destination_flags = (
+            int(a_existing_flags) if a_existing_flags is not None else 0
+        )
+        b_destination_flags = (
+            int(b_existing_flags) if b_existing_flags is not None else 0
+        )
         a_position, a_rotation = (
             a_transform
             if a_transform is not None
@@ -2333,12 +2414,14 @@ def link_doors(
                     "destinationRawFormId": b_raw,
                     "destinationPosition": a_dest_position,
                     "destinationRotation": a_dest_rotation,
+                    "destinationFlags": a_destination_flags,
                 },
                 {
                     "rawFormId": b_raw,
                     "destinationRawFormId": a_raw,
                     "destinationPosition": b_dest_position,
                     "destinationRotation": b_dest_rotation,
+                    "destinationFlags": b_destination_flags,
                 },
             ],
         )
@@ -2395,6 +2478,9 @@ def link_doors(
                     "destinationRawFormId": other_raw,
                     "destinationPosition": dest_pos,
                     "destinationRotation": dest_rot,
+                    "destinationFlags": (
+                        a_destination_flags if role == "door_a" else b_destination_flags
+                    ),
                     "expectedDataBytes": expected_data,
                     "skipDataCheck": transform is None,
                     "skipScaleCheck": True,
@@ -2417,7 +2503,13 @@ def link_doors(
                 "destinationFormId": hex32(b_raw),
                 "destinationPosition": a_dest_position,
                 "destinationRotation": a_dest_rotation,
-                "xtelHex": encode_xtel(b_raw, a_dest_position, a_dest_rotation).hex(),
+                "flags": a_destination_flags,
+                "xtelHex": encode_xtel(
+                    b_raw,
+                    a_dest_position,
+                    a_dest_rotation,
+                    flags=a_destination_flags,
+                ).hex(),
                 "replacedExisting": a_existing,
                 "existingDestination": hex32(a_existing_dest) if a_existing_dest is not None else None,
             },
@@ -2426,7 +2518,13 @@ def link_doors(
                 "destinationFormId": hex32(a_raw),
                 "destinationPosition": b_dest_position,
                 "destinationRotation": b_dest_rotation,
-                "xtelHex": encode_xtel(a_raw, b_dest_position, b_dest_rotation).hex(),
+                "flags": b_destination_flags,
+                "xtelHex": encode_xtel(
+                    a_raw,
+                    b_dest_position,
+                    b_dest_rotation,
+                    flags=b_destination_flags,
+                ).hex(),
                 "replacedExisting": b_existing,
                 "existingDestination": hex32(b_existing_dest) if b_existing_dest is not None else None,
             },
@@ -2479,7 +2577,7 @@ def link_doors(
         )
         summary = (
             f"Linked door REFR {hex32(a_raw)} <-> {hex32(b_raw)} with reciprocal "
-            "28-byte XTEL payloads; verified with bethkit."
+            "32-byte XTEL payloads; verified with bethkit."
         )
         decorate = _decorate_preview_factory(
             "doorLink",
@@ -2612,6 +2710,7 @@ def _verify_link_draft(
             int(expected["destinationRawFormId"]),
             expected["destinationPosition"],
             expected["destinationRotation"],
+            flags=int(expected.get("destinationFlags", 0)),
         )
         actual_xtel = tree_map.get(b"XTEL")
         if actual_xtel != expected_xtel:
@@ -2661,37 +2760,58 @@ def _verify_link_draft(
         import bethkit as bk
 
         with bk.Plugin.from_bytes(draft, bk.Game.SKYRIM_SE, name=target_name) as plugin:
-            masters_after = [str(item) for item in (plugin.masters or [])]
-            if masters_after != list(expected_masters):
-                fail(
-                    "bethkit reopened the linked plugin with an unexpected master list.",
-                    expectedMasters=list(expected_masters),
-                    actualMasters=masters_after,
-                )
-            for expected in ref_expectations:
-                raw = int(expected["rawFormId"])
-                reopened = plugin.find_record(raw)
-                if reopened is None or bytes(reopened.signature) != REFR_SIGNATURE_BYTES:
+            catalog = bk.SchemaCatalog.embedded()
+            package = catalog.package(bk.Game.SKYRIM_SE)
+            context = bk.SemanticContext(package)
+            try:
+                masters_after = [str(item) for item in (plugin.masters or [])]
+                if masters_after != list(expected_masters):
                     fail(
-                        "bethkit could not reopen a linked door REFR record.",
-                        formId=hex32(raw),
+                        "bethkit reopened the linked plugin with an unexpected master list.",
+                        expectedMasters=list(expected_masters),
+                        actualMasters=masters_after,
                     )
-                opened = {
-                    bytes(reopened.subrecord_at(index).signature): bytes(
-                        reopened.subrecord_at(index).raw_bytes
+                for expected in ref_expectations:
+                    raw = int(expected["rawFormId"])
+                    reopened = plugin.find_record(raw)
+                    if reopened is None or bytes(reopened.signature) != REFR_SIGNATURE_BYTES:
+                        fail(
+                            "bethkit could not reopen a linked door REFR record.",
+                            formId=hex32(raw),
+                        )
+                    opened = {
+                        bytes(reopened.subrecord_at(index).signature): bytes(
+                            reopened.subrecord_at(index).raw_bytes
+                        )
+                        for index in range(reopened.subrecord_count())
+                    }
+                    expected_xtel = encode_xtel(
+                        int(expected["destinationRawFormId"]),
+                        expected["destinationPosition"],
+                        expected["destinationRotation"],
+                        flags=int(expected.get("destinationFlags", 0)),
                     )
-                    for index in range(reopened.subrecord_count())
-                }
-                expected_xtel = encode_xtel(
-                    int(expected["destinationRawFormId"]),
-                    expected["destinationPosition"],
-                    expected["destinationRotation"],
-                )
-                if opened.get(b"XTEL") != expected_xtel:
-                    fail(
-                        "bethkit reopened a linked door with an unexpected XTEL payload.",
-                        formId=hex32(raw),
+                    if opened.get(b"XTEL") != expected_xtel:
+                        fail(
+                            "bethkit reopened a linked door with an unexpected XTEL payload.",
+                            formId=hex32(raw),
+                        )
+                    validation = context.validate(
+                        reopened, localized=plugin.is_localized
                     )
+                    if getattr(validation, "has_errors", False):
+                        fail(
+                            "bethkit schema validation reported errors for a linked door REFR record.",
+                            formId=hex32(raw),
+                            diagnostics=[
+                                str(item)
+                                for item in getattr(validation, "diagnostics", ())
+                            ],
+                        )
+            finally:
+                context.close()
+                package.close()
+                catalog.close()
     except EditingError:
         raise
     except Exception as exc:
@@ -2709,9 +2829,11 @@ def _verify_link_draft(
         "referencesFound": [hex32(int(item["rawFormId"])) for item in ref_expectations],
         "groupPlacementVerified": True,
         "xtelVerified": True,
+        "xtelFlagsVerified": True,
         "positionsRotationsVerified": True,
         "reciprocalLinksVerified": True,
         "preservedSubrecords": True,
+        "schemaValidated": True,
     }
 
 
