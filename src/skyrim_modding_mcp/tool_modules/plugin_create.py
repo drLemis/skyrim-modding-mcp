@@ -70,8 +70,9 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
 
         plugin is a workspace-relative plugin path, or an explicit absolute path. Non-plugin paths, official masters, and invalid plugins are refused.
         A stale destination can be detected with expected_target_sha256. Existing destination files are backed up and replaced by default; overwrite=False refuses an existing destination without changes.
-        Copies plugin files atomically, copies sibling Strings/*.STRINGS, *.DLSTRINGS, and *.ILSTRINGS tables, then refreshes the server index.
-        Returns sourcePath, targetPath, kind, flags, masters, description, localized, backupId, backup metadata, strings copied, validation, and indexRefresh status.
+        Copies plugin files atomically, copies sibling Strings/*.STRINGS, *.DLSTRINGS, and *.ILSTRINGS tables, validates and copies the sibling Scripts bundle (.pex into Data/Scripts and .psc into Data/Scripts/Source), then refreshes the server index.
+        Existing script files are backed up too, and a plugin or script failure rolls back plugin, string, and script replacements. If the plugin install fails, no script files are copied.
+        Returns sourcePath, targetPath, kind, flags, masters, description, localized, backupId, backup metadata, strings copied, scripts copied and backup IDs, validation, and indexRefresh status.
         """
         def run(engine: Any) -> dict[str, Any]:
             # Cached plugin handles keep destination files open on Windows,
