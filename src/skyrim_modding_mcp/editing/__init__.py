@@ -74,6 +74,15 @@ from .new_records import (
     record_create,
     resolve_plan_for_apply,
 )
+from .containers_leveled import (
+    AuthoringError,
+    ContainerAuthoringError,
+    LeveledListAuthoringError,
+    container_create,
+    container_edit,
+    leveled_list_create,
+    leveled_list_edit,
+)
 from .worldspaces import (
     WorldspaceCreateError,
     build_worldspace_subrecords,
@@ -127,6 +136,9 @@ __all__ = [
     "VmadEditError",
     "VMAD_OPERATIONS",
     "StringEditError",
+    "AuthoringError",
+    "ContainerAuthoringError",
+    "LeveledListAuthoringError",
     "ParsedPlugin",
     "RawGroup",
     "RawRecord",
@@ -137,7 +149,11 @@ __all__ = [
     "apply_plan",
     "build_worldspace_subrecords",
     "copy_record_override",
+    "container_create",
+    "container_edit",
     "create_record",
+    "leveled_list_create",
+    "leveled_list_edit",
     "delete_record",
     "load_pending_plan",
     "override_record",
