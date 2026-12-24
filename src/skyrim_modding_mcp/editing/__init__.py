@@ -89,6 +89,14 @@ from .cells import (
     cell_create,
     create_cell,
 )
+from .bulk import (
+    BatchEditError,
+    BulkEditError,
+    batch_edit,
+    bulk_override,
+    merge_leveled_lists,
+    resolve_conflicts,
+)
 from .worldspaces import (
     WorldspaceCreateError,
     build_worldspace_subrecords,
@@ -143,8 +151,14 @@ __all__ = [
     "VMAD_OPERATIONS",
     "StringEditError",
     "AuthoringError",
+    "BatchEditError",
+    "BulkEditError",
     "ContainerAuthoringError",
     "LeveledListAuthoringError",
+    "batch_edit",
+    "bulk_override",
+    "merge_leveled_lists",
+    "resolve_conflicts",
     "ParsedPlugin",
     "RawGroup",
     "RawRecord",
