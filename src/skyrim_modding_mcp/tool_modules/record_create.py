@@ -9,6 +9,7 @@ from mcp.server.mcpserver import Context
 from .. import editing
 from ..editing import EditingError
 from ..server import AppContext
+from ._lookup import resolve_lookup
 
 
 def _guard(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -54,11 +55,7 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
 
         def run(engine: Any) -> dict[str, Any]:
             def lookup(query: Any) -> Any:
-                lock = getattr(engine, "lock", None)
-                if lock is not None:
-                    with lock:
-                        return engine._resolve_identity(query)
-                return engine._resolve_identity(query)
+                return resolve_lookup(engine, query)
 
             return _guard(
                 lambda: editing.create_record(

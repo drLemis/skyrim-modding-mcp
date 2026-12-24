@@ -73,9 +73,18 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
         Copies plugin files atomically, copies sibling Strings/*.STRINGS, *.DLSTRINGS, and *.ILSTRINGS tables, then refreshes the server index.
         Returns sourcePath, targetPath, kind, flags, masters, description, localized, backupId, backup metadata, strings copied, validation, and indexRefresh status.
         """
-        return call(
-            ctx,
-            lambda engine: _guard(
+        def run(engine: Any) -> dict[str, Any]:
+            # Cached plugin handles keep destination files open on Windows,
+            # which blocks replacing an existing installed plugin.
+            close_handles = getattr(engine, "_close_handles", None)
+            if callable(close_handles):
+                lock = getattr(engine, "lock", None)
+                if lock is not None:
+                    with lock:
+                        close_handles()
+                else:
+                    close_handles()
+            return _guard(
                 lambda: editing.install_plugin(
                     plugin,
                     data_dir=engine.cfg.data_dir,
@@ -86,5 +95,6 @@ def register(mcp: Any, call: Any, READ_ONLY: Any, MUTATES: Any) -> None:
                         wait_seconds=10.0
                     ),
                 )
-            ),
-        )
+            )
+
+        return call(ctx, run)

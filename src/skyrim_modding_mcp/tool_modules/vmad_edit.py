@@ -9,6 +9,7 @@ from mcp.server.mcpserver import Context
 from .. import editing
 from ..editing import EditingError
 from ..server import AppContext
+from ._lookup import resolve_lookup
 
 
 def _guard(fn: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -44,14 +45,7 @@ def register(mcp: Any, call: Callable[[Any, Callable[[Any], dict[str, Any]]], di
 
         def run(engine: Any) -> dict[str, Any]:
             def resolver(query: Any) -> Any:
-                lookup = getattr(engine, "_resolve_vmad_identity", None)
-                if lookup is None:
-                    lookup = getattr(engine, "_resolve_identity")
-                lock = getattr(engine, "lock", None)
-                if lock is not None:
-                    with lock:
-                        return lookup(query)
-                return lookup(query)
+                return resolve_lookup(engine, query, identity_method="_resolve_vmad_identity")
 
             return _guard(
                 lambda: editing.vmad_edit(
