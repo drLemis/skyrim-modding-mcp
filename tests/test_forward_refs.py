@@ -246,7 +246,10 @@ def _make_plugins(data_dir: Path) -> None:
             ),
             _group(
                 b"REFR",
-                [_refr("RefField", 0x01000801, 0x00000800)],
+                [
+                    _refr("RefField", 0x01000801, 0x00000800),
+                    _refr("NullRef", 0x01000802, 0),
+                ],
             ),
             _group(
                 b"QUST",
@@ -316,6 +319,14 @@ def test_record_references_lists_decoded_field_target(engine: Engine) -> None:
     assert entry["editorId"] == "TargetStat"
     assert entry["name"] == "Winning Name"
     assert entry["winningPlugin"] == "ModB.esp"
+
+
+def test_record_references_skips_null_formids(engine: Engine) -> None:
+    result = forward_refs.record_references(engine, "NullRef")
+    assert result["ok"] is True
+    assert result["count"] == 0
+    assert result["references"] == []
+    assert result["unresolvedCount"] == 0
 
 
 def test_record_references_accepts_local_formid_with_source_plugin(

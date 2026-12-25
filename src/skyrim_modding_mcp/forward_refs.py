@@ -31,8 +31,9 @@ def _collect_named_formids(
     if depth > 16:
         return
     if isinstance(value, bk.TypedFormId):
-        if path:
-            out.append((path[:240], int(value.raw)))
+        raw_form_id = int(value.raw)
+        if path and raw_form_id:
+            out.append((path[:240], raw_form_id))
         return
     if isinstance(value, bk.NamedField):
         name = str(value.name)
