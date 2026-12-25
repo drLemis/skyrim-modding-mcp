@@ -442,7 +442,8 @@ def test_delete_previews_removes_only_record_and_keeps_others(
 
     # The compressed record still has its compressed flag and payload bytes.
     parsed = editing.parse_plugin_bytes(target.read_bytes(), name=target.name)
-    records = [record for record in parsed.children[0].children]  # type: ignore[union-attr]
+    stat_group = next(group for group in parsed.children if group.label == b"STAT")  # type: ignore[union-attr]
+    records = [record for record in stat_group.children]  # type: ignore[union-attr]
     compressed = next(r for r in records if r.form_id == 0x00000802)
     assert compressed.compressed is True
 
