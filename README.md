@@ -4,6 +4,8 @@
 
 [![Skyrim Modding MCP on mcprush](https://mcprush.com/badge/skyrim-modding-mcp/score.svg)](https://mcprush.com/to/skyrim-modding-mcp?ref=badge)
 
+[![skyrim-modding-mcp MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/drLemis/skyrim-modding-mcp/badges/score.svg)](https://glama.ai/mcp/servers/drLemis/skyrim-modding-mcp)
+
 An MCP server for Skyrim Special Edition mod development.
 
 The MCP server name is `skyrim-modding`. Tool names use the `skyrim_` prefix and underscores, for example `skyrim_status`. Use the exact tool names from the tool list.
