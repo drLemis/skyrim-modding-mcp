@@ -14,6 +14,7 @@ Coverage:
 - BSA/BA2 archive entries, loose assets, model lookup, DDS texture info, and NIF texture usage.
 - NIF meshes: materials, shaders, controllers, geometry bounds, scene graph, world bounds, skinning, collision, and raw vertices and triangles.
 - Papyrus scripts: compiled PEX metadata, call graphs, bytecode disassembly, and loose PSC source text.
+- Workspace-based authoring: plugins and records, VMAD, cells, worldspaces, references, doors, containers, leveled lists, NPCs, packages, dialogue, quests, scenes, landscape, navmesh, bulk edits, script compilation, and plugin installation/load order management.
 
 Links: [GitHub](https://github.com/drLemis/skyrim-modding-mcp) | [Issues](https://github.com/drLemis/skyrim-modding-mcp/issues)
 
@@ -177,11 +178,66 @@ The server does not read MO2 mod folders. Point `data_dir` at the folder that ho
 | `skyrim_texture_info` | Read a DDS texture from a loose file or archive and report dimensions, format, mip count, cubemap flag, and estimated VRAM. |
 | `skyrim_find_asset_usage` | Map a model or texture path to the NIF assets and records that use it. |
 | `skyrim_gamesetting` | Search GMST records by EditorID or value, with optional type and plugin filters. |
+| `skyrim_plugin_create` | Create an empty workspace plugin. |
+| `skyrim_plugin_install` | Copy a workspace plugin and its script bundle to Data with a backup. |
+| `skyrim_plugin_enable` | Enable an installed plugin in managed load-order files. |
+| `skyrim_plugin_disable` | Disable a plugin in managed load-order files. |
+| `skyrim_edit_preview` | Preview an edit against the workspace plan state. |
+| `skyrim_edit_apply` | Apply a pending workspace edit plan. |
+| `skyrim_edit_discard` | Discard a pending workspace edit plan. |
+| `skyrim_edit_history` | List workspace edit history and backups. |
+| `skyrim_edit_undo` | Undo an applied edit from its backup. |
+| `skyrim_record_override` | Copy an existing record from a source plugin into a target plugin. |
+| `skyrim_record_delete` | Delete one record and prune empty groups. |
+| `skyrim_record_edit` | Edit schema paths or raw subrecords in one record. |
+| `skyrim_record_create` | Create a new record from a template or raw subrecords. |
+| `skyrim_bulk_override` | Copy many records or conflict records in one plan. |
+| `skyrim_resolve_conflicts` | Resolve conflicting overrides by choosing a source plugin. |
+| `skyrim_merge_leveled_lists` | Merge leveled-list entries into a target list. |
+| `skyrim_batch_edit` | Apply a list of record edits and deletes in one plan. |
+| `skyrim_string_edit` | Edit localized plugin strings and string tables. |
+| `skyrim_vmad_edit` | Edit VMAD scripts, properties, aliases, and fragments. |
+| `skyrim_worldspace_create` | Create a new WRLD worldspace with grid groups. |
+| `skyrim_cell_create` | Create a new interior or exterior CELL. |
+| `skyrim_cell_override` | Override an existing exterior cell in a target plugin. |
+| `skyrim_cell_clone` | Clone an interior cell with its references. |
+| `skyrim_place_reference` | Place a REFR or ACHR in a cell with transforms and optional data. |
+| `skyrim_door_create` | Create a DOOR base record from a template. |
+| `skyrim_door_link` | Link paired load doors with reciprocal XTEL data. |
+| `skyrim_container_create` | Create a CONT container from a template or raw data. |
+| `skyrim_container_edit` | Edit container items, count, weight, flags, and fields. |
+| `skyrim_leveled_list_create` | Create a LVLI leveled list from a template or raw data. |
+| `skyrim_leveled_list_edit` | Edit leveled-list entries and fields. |
+| `skyrim_npc_create` | Create an NPC from a template and optionally place it. |
+| `skyrim_package_create` | Create a PACK AI package with schedules, targets, procedures, and conditions. |
+| `skyrim_package_edit` | Edit an existing AI package. |
+| `skyrim_package_link` | Link a package to one or more NPCs. |
+| `skyrim_dialogue_create` | Create a DIAL topic with ordered INFO responses. |
+| `skyrim_dialogue_edit` | Edit an existing dialogue topic and responses. |
+| `skyrim_quest_create` | Create a QUST quest with stages, objectives, aliases, and VMAD. |
+| `skyrim_quest_edit` | Edit an existing quest and its ordered data. |
+| `skyrim_scene_create` | Create a SCEN scene with actors, phases, actions, and conditions. |
+| `skyrim_scene_edit` | Edit an existing scene. |
+| `skyrim_landscape_create` | Create LAND terrain data for a cell. |
+| `skyrim_landscape_edit` | Edit existing landscape data. |
+| `skyrim_navmesh_create` | Create NAVM navmesh data. |
+| `skyrim_navmesh_edit` | Edit existing navmesh data. |
+| `skyrim_script_create` | Create a validated Papyrus `.psc` source in the workspace bundle. |
+| `skyrim_script_compile` | Compile a workspace `.psc` script to `.pex`. |
+| `skyrim_script_inspect` | Inspect workspace script source and compiled bundle status. |
 
 FormID input accepts `000EBEBF`, `0x0010CC8E`, `Skyrim.esm:0x0EBEBF`, or `FormID: 0xFE00083F`.
 Pass `plugin="Skyrim.esm"` with a local object id such as `0x0EBEBF`.
 `0xFF......` ids are runtime references and have no plugin record.
 `0xFE......` ids select a light plugin by slot.
+
+## Editing and authoring workflow
+
+Authoring tools write to a workspace instead of modifying real Data directly. The default workspace is `~/.skyrim-modding-mcp/workspace`; set `SKYRIM_MODDING_MCP_HOME` to change the home folder. Plugin creation, record edits, VMAD edits, cell and reference authoring, NPC/dialogue/quest/scene authoring, landscape and navmesh tools, script bundle tools, and bulk edits all use this workspace.
+
+Editing calls preview by default and write nothing until `apply=True`. A pending change is stored as a plan. Use `skyrim_edit_preview`, `skyrim_edit_apply`, `skyrim_edit_discard`, `skyrim_edit_history`, and `skyrim_edit_undo` to inspect, apply, discard, list, or undo plans. Each applied edit stores a backup in the workspace. New plugins use TES4 HEDR version 1.71 and canonical Skyrim top-level group order.
+
+Installation is separate from editing. `skyrim_plugin_install` copies the workspace plugin and its `Scripts` bundle into the configured Data folder and creates a backup of replaced files. `skyrim_plugin_enable` and `skyrim_plugin_disable` update managed load-order files; Vortex-managed lists require `allow_managed=True`. `skyrim_validate_mod` checks the final plugin for missing masters, unresolved FormIDs, and missing assets.
 
 ## Example calls
 
